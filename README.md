@@ -144,14 +144,14 @@ node _dev/test-engine.mjs       #  64  full engine runs against a mocked chrome 
 node _dev/test-merge.mjs        #  41  fMP4 audio merging
 node _dev/test-popup.mjs        # 132  source list, quality picker, task buttons, retry, list height
 node _dev/test-settings.mjs     #  84  subfolder normalisation, settings, i18n, custom folder writing
-node _dev/test-sniff.mjs        #  85  background sniffing, attribution, the badge, retry, per-page scope, DASH filtering, concurrent reports
-node _dev/test-inject.mjs       #  42  page hooks in a VM sandbox, JSON response scanning
+node _dev/test-sniff.mjs        #  88  background sniffing, attribution, the badge, retry, per-page scope, DASH and segment filtering, concurrent reports
+node _dev/test-inject.mjs       #  45  page hooks in a VM sandbox, JSON response scanning, segment filtering
 node _dev/test-referer.mjs      #  23  referer decisions against a fake fetch
 node _dev/test-pause.mjs        # 116  pause / resume / snapshot saving / retry from a kept breakpoint
 node _dev/test-store.mjs        #  25  staging and cleanup against an in-memory OPFS
 ```
 
-650 assertions in total. The number on the right of each suite is its assertion count. The fixtures are real media generated with ffmpeg, plus one CMAF set taken from a live HLS feed to cover the split-audio path.
+656 assertions in total. The number on the right of each suite is its assertion count. The fixtures are real media generated with ffmpeg, plus one CMAF set taken from a live HLS feed to cover the split-audio path.
 
 ## Known limits
 

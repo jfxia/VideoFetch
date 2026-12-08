@@ -19,7 +19,10 @@
   var OPFS_PREFIX = 'vf-rec-';
   var SEG_BYTES = 8 * 1024 * 1024;
   var MEDIA_RE = /\.(m3u8|m3u|mpd|mp4|m4v|webm|mkv|mov|flv|f4v|mp3|m4a|aac|ogg|oga|opus|wav|flac)(?:[?#]|$)/i;
-  var SEG_RE = /\.(ts|m4s|cmfv|cmfa|m4f)(?:[?#]|$)/i;
+  // 分片与初始化段：单个文件不是能独立播放的媒体，报上去只会得到几百字节的碎片。
+  // .dash 是 DASH 的初始化段（BBC 每个码率一份，mime 却是 video/mp4），漏掉它就会
+  // 因为「content-type 像视频」而被当成直链，列表里堆出一排 DASH。
+  var SEG_RE = /\.(ts|m4s|m4f|cmfv|cmfa|cmft|cmf[at]|ism|ismv|isma|dash)(?:[?#]|$)/i;
   // 图片、文档这类非媒体内容，第一道就拦掉，省得进消息管道
   var NON_MEDIA_RE = /\.(?:jpe?g|png|gif|webp|avif|bmp|svg|ico|tiff?|heic|pdf|zip|rar|7z|gz|docx?|xlsx?|pptx?|txt|xml|html?|css|js|mjs|json|woff2?|ttf|eot)(?:[?#]|$)/i;
 

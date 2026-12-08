@@ -472,5 +472,43 @@ console.log('\n[12] 换个站点、换个接口名，照样找得到清单');
   ok(!events.some((e) => e.data && /leak\.m3u8/.test(e.data.url)), 'HTML 正文不参与清单扫描');
 }
 
+/* ---------- [13] DASH 初始化段（.dash，mime 却是 video/mp4）不上报 ---------- */
+console.log('\n[13] DASH 初始化段不上报');
+{
+  events.length = 0;
+  perfEntries.length = 0;
+  // BBC 的 DASH 初始化段：地址是 .dash，CDN 给的 content-type 是 video/mp4。
+  // 光看 mime 会当成可下的直链，列表里就是「DASH · 687 B」那种条目。
+  const ctx = makeCtx(async (url) =>
+    String(url).includes('.dash')
+      ? playResponse('video/mp4')
+      : playResponse('video/mp4')
+  );
+  vm.runInContext(readFileSync(new URL('../content/inject.js', import.meta.url), 'utf8'), ctx);
+
+  await ctx.fetch('https://vod-dash-ww-live.akamaized.net/usp/auth/vod/abc/vf_p0.ism/pc_hd_abr_v2-a736af67-754e-44e5-89ab-50cfeb7da391-video=827000.dash?sid=1');
+  await sleep(30);
+  ok(!events.some((e) => e.kind === 'media' && /\.dash/.test(e.data.url)), 'DASH 初始化段不进页面上报');
+
+  // 同一次会话里真正能下的直链仍要照常上报，别把整条通道关掉
+  await ctx.fetch('https://cdn.example.net/videos/5f3c9a1b/720.mp4');
+  await sleep(30);
+  ok(events.some((e) => e.kind === 'media' && /720\.mp4$/.test(e.data.url)), '同一页面的完整 mp4 直链照常上报');
+
+  // 分片后缀（.m4s/.ts/.ism）同样拦掉，且不因 mime 是 video/* 而放行
+  for (const u of [
+    'https://cdn.example.net/v/1/seg-9.m4s',
+    'https://cdn.example.net/v/1/seg-9.ts',
+    'https://cdn.example.net/v/1/manifest.ism'
+  ]) {
+    await ctx.fetch(u);
+  }
+  await sleep(30);
+  ok(
+    !events.some((e) => e.kind === 'media' && /(?:seg-9|manifest)\b/.test(e.data.url)),
+    '分片与清单后缀一律不上报（即便 mime 看起来像视频）'
+  );
+}
+
 console.log('\n========== ' + (fail ? 'FAILED' : 'PASSED') + ' ' + pass + '/' + (pass + fail) + ' ==========');
 process.exit(fail ? 1 : 0);

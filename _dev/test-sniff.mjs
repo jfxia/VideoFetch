@@ -760,5 +760,45 @@ console.log('\n[17] BBC 文章页真实响应的形态（2026-12 抓取）');
   );
 }
 
+console.log('\n[18] 页面上报通道同样拦 DASH 初始化段');
+{
+  const T = 52;
+  const base =
+    'https://vod-dash-ww-live.akamaized.net/usp/auth/vod/piff_abr_full_hd/53da3d-p0ps1svz/vf_p0ps1svz_a736af67-754e-44e5-89ab-50cfeb7da391.ism/';
+  const send = (items, id = T) =>
+    fireMsg(
+      { target: 'sw', type: 'page-media', items },
+      { tab: { id, url: 'https://www.bbc.com/zhongwen/articles/x/simp', title: 'BBC 中文' } }
+    );
+
+  // 页面上报没有可靠的 content-type：资源计时通道什么也拿不到，XHR 钩子拿到的是
+  // video/mp4。四个码率各有一条初始化段，正是用户截图里那四张「DASH」卡片。
+  await send([
+    { url: base + 'dash/vf_p0ps1svz-video=827000.dash?sid=1', type: 'file', mime: 'video/mp4' },
+    { url: base + 'dash/vf_p0ps1svz-video=1604000.dash?sid=1', type: 'file', mime: 'video/mp4' },
+    { url: base + 'dash/vf_p0ps1svz-video=2812000.dash?sid=1', type: 'file', mime: 'video/mp4' },
+    { url: base + 'dash/vf_p0ps1svz-audio_eng=96000.dash?sid=1', type: 'file', mime: '' }
+  ]);
+  await sleep(60);
+
+  const r = await fireMsg({ target: 'sw', type: 'list', tabId: T });
+  ok(r.items.length === 0, '四条初始化段一条都不进列表', r.items.map((i) => i.url.slice(-30)).join(' | '));
+
+  // 同一通道里真正可下的直链不受影响
+  await send([{ url: base + 'pc_hd_abr_v2-a736af67-754e-44e5-89ab-50cfeb7da391-video=1604000-1.mp4?sid=1', type: 'file', mime: 'video/mp4' }]);
+  await sleep(60);
+  const r2 = await fireMsg({ target: 'sw', type: 'list', tabId: T });
+  ok(r2.items.length === 1, '可下的完整 mp4 照常入列', String(r2.items.length));
+
+  // 旧版本已经收进存储的条目：打开弹窗时按同一规则清掉，不必让用户手动删
+  const T2 = 53;
+  sessionStore.set('vf:tab:' + T2, [
+    { url: base + 'dash/vf_p0ps1svz-video=827000.dash?sid=9', type: 'file', mime: 'video/mp4', ts: Date.now() },
+    { url: base + 'pc_hd_abr_v2-a736af67-754e-44e5-89ab-50cfeb7da391-video=1604000-1.mp4?sid=9', type: 'file', mime: 'video/mp4', ts: Date.now() }
+  ]);
+  const r3 = await fireMsg({ target: 'sw', type: 'list', tabId: T2 });
+  ok(r3.items.length === 1, '存储里遗留的 .dash 在读取时被清掉，只留能下的一条', String(r3.items.length));
+}
+
 console.log('\n========== ' + (fail ? 'FAILED' : 'PASSED') + ' ' + pass + '/' + (pass + fail) + ' ==========');
 process.exit(fail ? 1 : 0);

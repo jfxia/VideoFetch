@@ -4,7 +4,7 @@
  */
 
 const MEDIA_EXT = /\.(m3u8|m3u|mpd|mp4|m4v|webm|mkv|mov|flv|f4v|mp3|m4a|aac|ogg|oga|opus|wav|flac)(?:[?#]|$)/i;
-const SEGMENT_EXT = /\.(ts|m4s|cmfv|cmfa|m4f|cmf[at]|ism|dash)(?:[?#]|$)/i;
+const SEGMENT_EXT = /\.(ts|m4s|m4f|cmfv|cmfa|cmft|cmf[at]|ism|ismv|isma|dash)(?:[?#]|$)/i;
 const HLS_MIME = /(application\/(vnd\.apple\.mpegurl|x-mpegurl|mpegurl|vnd\.apple\.mpegURL)|audio\/(mpegurl|x-mpegurl))/i;
 const VIDEO_MIME = /^(video|audio)\//i;
 
@@ -243,6 +243,10 @@ function isJunkItem(it) {
   // 历史遗留数据走 list 时的清理也会被这里拦住。
   if (/\.mpd(?:[?#]|$)/i.test(it.url)) return true;
   if (it.mime && /dash\+xml/i.test(String(it.mime))) return true;
+  // 分片与初始化段：单个文件放不了，也是「几百字节」那类条目的来源。DASH 的初始化段
+  // 叫 .dash，CDN 却按 video/mp4 返回，光看 mime 会当成可下的直链。
+  // 放在 mime 判断之前，任何通道对这种地址都不再放行。
+  if (SEGMENT_EXT.test(it.url)) return true;
   if (it.type !== 'file') return false;
   const mt = String(it.mime || '').toLowerCase();
   if (/^image\//.test(mt)) return true;
