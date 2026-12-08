@@ -148,14 +148,14 @@ node _dev/test-engine.mjs       #  64  引擎全流程（mock chrome API）
 node _dev/test-merge.mjs        #  41  fMP4 音轨合并
 node _dev/test-popup.mjs        # 132  源列表、档位选择、任务卡按钮、失败重试、列表高度
 node _dev/test-settings.mjs     #  84  子目录规整、设置读写、词表对齐、写自定义文件夹
-node _dev/test-sniff.mjs        #  79  后台嗅探、归属、角标、重试、按页归属、DASH 过滤
-node _dev/test-inject.mjs       #  39  页面 hook（vm 沙箱）、接口 JSON 扫描
+node _dev/test-sniff.mjs        #  81  后台嗅探、归属、角标、重试、按页归属、DASH 过滤、并发上报
+node _dev/test-inject.mjs       #  42  页面 hook（vm 沙箱）、JSON 响应扫描
 node _dev/test-referer.mjs      #  23  防盗链决策（假 fetch）
 node _dev/test-pause.mjs        # 116  暂停 / 继续 / 快照保存 / 失败后断点续传
 node _dev/test-store.mjs        #  25  临时存储与清理（内存版 OPFS）
 ```
 
-合计 641 项断言。右侧数字为该套件的断言条数。夹具为 ffmpeg 生成的真实媒体，另有一组取自线上 HLS 的 CMAF 分片，用于覆盖「分离音轨合并」这条路径。
+合计 646 项断言。右侧数字为该套件的断言条数。夹具为 ffmpeg 生成的真实媒体，另有一组取自线上 HLS 的 CMAF 分片，用于覆盖「分离音轨合并」这条路径。
 
 ## 已知限制
 

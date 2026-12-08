@@ -416,7 +416,7 @@ console.log('\n[11] mediaselector 接口里的 m3u8');
     })
   );
   vm.runInContext(readFileSync(new URL('../content/inject.js', import.meta.url), 'utf8'), ctx);
-  // 地址里没有 /api/、没有 .json，只有 /mediaselector/ 与 /format/json/
+  // 判据是 content-type，不看地址；这条只验证这个真实响应能被读到
   await ctx.fetch(
     'https://open.live.bbc.co.uk/mediaselector/6/select/version/3.0/mediaset/pc/cvid/urn:bbc:pips:pid:p0ps1svz/format/json/cors/1?sid=X'
   );
@@ -427,6 +427,49 @@ console.log('\n[11] mediaselector 接口里的 m3u8');
   const hls = events.find((e) => e.kind === 'media' && /m3u8/.test(e.data.url));
   ok(hls && hls.data.type === 'hls', '标为 hls', hls && hls.data.type);
   ok(!urls.some((u) => /\.mpd/.test(u)), 'DASH 清单不在页面侧上报');
+}
+
+/* ---------- [12] 判据是响应内容，不是接口地址 ---------- */
+console.log('\n[12] 换个站点、换个接口名，照样找得到清单');
+{
+  events.length = 0;
+  perfEntries.length = 0;
+  // 地址里没有任何特征词：没有 api、没有 .json、没有 playlist / manifest
+  const ctx = makeCtx(async () =>
+    jsonResponse({
+      result: {
+        sources: [
+          { src: '//cdn.example.net/videos/5f3c9a1b/master.m3u8?token=abc' },
+          { src: 'https://cdn.example.net/videos/5f3c9a1b/1080.mp4' }
+        ]
+      }
+    })
+  );
+  vm.runInContext(readFileSync(new URL('../content/inject.js', import.meta.url), 'utf8'), ctx);
+  await ctx.fetch('https://play.example.com/v1/playback/config?vid=abc');
+  await sleep(30);
+
+  const urls = events.filter((e) => e.kind === 'media').map((e) => e.data.url);
+  ok(
+    urls.some((u) => u === 'https://cdn.example.net/videos/5f3c9a1b/master.m3u8?token=abc'),
+    '地址不含特征词也能提取（协议相对地址按页面补成 https）',
+    urls.join(' ')
+  );
+  ok(urls.some((u) => /1080\.mp4$/.test(u)), '正文里的直链同样提取');
+
+  // 非 JSON 的正文不扫：HTML 里出现的样例地址不该被当成媒体
+  events.length = 0;
+  const ctx2 = makeCtx(async () => ({
+    ok: true,
+    headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'text/html; charset=utf-8' : '') },
+    clone() {
+      return { text: async () => '<video src="https://x.test/leak.m3u8"></video>' };
+    }
+  }));
+  vm.runInContext(readFileSync(new URL('../content/inject.js', import.meta.url), 'utf8'), ctx2);
+  await ctx2.fetch('https://play.example.com/page');
+  await sleep(30);
+  ok(!events.some((e) => e.data && /leak\.m3u8/.test(e.data.url)), 'HTML 正文不参与清单扫描');
 }
 
 console.log('\n========== ' + (fail ? 'FAILED' : 'PASSED') + ' ' + pass + '/' + (pass + fail) + ' ==========');

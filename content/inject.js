@@ -221,12 +221,16 @@
   // 站点通常在播放前先用 API 拿到视频清单（X 的 video_info.variants 就是），
   // 从 JSON 里直接提取地址比等播放器请求更可靠。
   //
-  // 接口的地址形态很杂：X 走 /i/api/graphql，BBC 走 open.live.bbc.co.uk/mediaselector，
-  // 还有些站把清单放在 /select/、/playlist、manifest 一类路径下。只认 graphql/api/.json
-  // 会把后面这些漏掉——BBC 的页面用 DASH 播放，HLS 地址只出现在 mediaselector 的响应里，
-  // 漏掉它，列表里就只剩一堆下不出东西的 DASH 清单。
-  function isApiJson(u) {
-    return /(graphql|\/api\/|\.json\b|mediaselector|\/select\/|playlist|manifest)/i.test(String(u || ''));
+  // 判据只看响应本身：content-type 是 JSON（或有站点用 text/plain 包 JSON）。
+  // 不按接口地址猜——地址形态没有边界，X 是 /i/api/graphql，BBC 是
+  // /mediaselector/6/select/.../format/json/，还有站叫 /playback、/player/config、
+  // /watch/av123。任何一份地址白名单都迟早漏掉下一次遇到的站点，而漏掉的那一站
+  // 就只剩下载不出东西的清单。正文扫描的开销可以忽略：sniffJson 开头先做子串早退，
+  // 不含 m3u8/mp4 的正文扫一遍就走完。
+  function isJsonBody(ct) {
+    var m = String(ct || '').toLowerCase();
+    if (!m) return false;
+    return m.indexOf('json') >= 0 || /^text\/plain/.test(m);
   }
 
   function sniffJson(text) {
@@ -235,7 +239,8 @@
       if (text.indexOf('m3u8') < 0 && text.indexOf('.mp4') < 0) return;
       // JSON 里斜杠常被转义成 \/
       var s = text.replace(/\\\//g, '/');
-      var re = /https?:\/\/[^\s"'<>\\]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?/gi;
+      // 协议相对的地址（"//cdn.example.com/a.m3u8"）同样常见，交给 absUrl 补协议
+      var re = /(?:https?:)?\/\/[^\s"'<>\\]+?\.(?:m3u8|mp4)(?:\?[^\s"'<>\\]*)?/gi;
       var m;
       var n = 0;
       while ((m = re.exec(s)) && n < 40) {
@@ -274,8 +279,8 @@
             try {
               var ct = res.headers.get('content-type') || '';
               if (ct && url) report(url, { mime: ct.split(';')[0], type: guessType(url, ct), via: 'fetch' });
-              // 接口 JSON 里常带视频清单，顺带扒一遍（只处理 API 类请求，避免无谓开销）
-              if (res.ok && /json/i.test(ct) && url && isApiJson(url)) {
+              // 接口 JSON 里常带视频清单，顺带扒一遍
+              if (res.ok && isJsonBody(ct)) {
                 var cl = parseInt(res.headers.get('content-length') || '0', 10);
                 if (!cl || cl < 4 * 1024 * 1024) res.clone().text().then(sniffJson, function () {});
               }
@@ -309,7 +314,7 @@
             try {
               var ct = self.getResponseHeader('content-type') || '';
               if (ct) report(self.__vfUrl, { mime: ct.split(';')[0], type: guessType(self.__vfUrl, ct), via: 'xhr' });
-              if (/json/i.test(ct) && isApiJson(self.__vfUrl || '')) {
+              if (isJsonBody(ct)) {
                 try {
                   if (self.responseType === '' || self.responseType === 'text') {
                     if (typeof self.responseText === 'string') sniffJson(self.responseText);

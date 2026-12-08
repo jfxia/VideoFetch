@@ -639,5 +639,57 @@ console.log('\n[13] 同一份清单的多个镜像只留一条');
   ok(lastBadge(T) === '1', '红点只算一个视频', 'text=' + lastBadge(T));
 }
 
+console.log('\n[14] 同一页面的多条媒体并发到达，一条都不能丢');
+{
+  const T = 48;
+  const fire = (href) =>
+    fireHeaders({
+      url: href,
+      tabId: T,
+      type: 'xmlhttprequest',
+      frameId: 0,
+      initiator: 'https://news.example.com',
+      documentUrl: 'https://news.example.com/b',
+      responseHeaders: [{ name: 'content-type', value: 'video/mp4' }]
+    });
+
+  // 四条路径互不相同，也就不是镜像：这是「一页四段视频」的普通情形。
+  // 不逐个 await 是为了保住并发时序——先前每个调用各自建一次表，后建的那份
+  // 覆盖先建的，先到的条目凭空消失，列表里只剩最后一条。
+  fire('https://cdn.example.net/video/aaa111/v1.mp4');
+  fire('https://cdn.example.net/video/bbb222/v2.mp4');
+  fire('https://cdn.example.net/video/ccc333/v3.mp4');
+  fire('https://cdn.example.net/video/ddd444/v4.mp4');
+  await sleep(150);
+
+  const r = await fireMsg({ target: 'sw', type: 'list', tabId: T });
+  ok(r.items.length === 4, '并发上报的四条都在', String(r.items.length));
+}
+
+console.log('\n[15] 通用路径不当成镜像，免得合出别人的内容');
+{
+  const T = 49;
+  const fire = (href) =>
+    fireHeaders({
+      url: href,
+      tabId: T,
+      type: 'media',
+      frameId: 0,
+      initiator: 'https://site.example.org',
+      documentUrl: 'https://site.example.org/w',
+      responseHeaders: [{ name: 'content-type', value: 'video/mp4' }]
+    });
+
+  // 两家无关的站都叫 /media/video.mp4，路径没有区分度。合并了会把 A 的地址
+  // 换成 B 的，下载回来是另一个文件。
+  fire('https://a.example.com/media/video.mp4');
+  fire('https://b.example.net/media/video.mp4');
+  await sleep(150);
+
+  const r = await fireMsg({ target: 'sw', type: 'list', tabId: T });
+  const hits = r.items.filter((i) => /\/media\/video\.mp4$/.test(i.url));
+  ok(hits.length === 2, '同一通用路径在不同主机上算两条', String(hits.length));
+}
+
 console.log('\n========== ' + (fail ? 'FAILED' : 'PASSED') + ' ' + pass + '/' + (pass + fail) + ' ==========');
 process.exit(fail ? 1 : 0);

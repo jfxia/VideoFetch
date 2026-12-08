@@ -10,6 +10,7 @@ const VIDEO_MIME = /^(video|audio)\//i;
 
 /** @type {Map<number, Map<string, any>>} */
 const mediaByTab = new Map();
+const mediaLoading = new Map(); // tabId -> 正在进行的加载，供并发上报共用
 /** @type {Map<string, any>} */
 const tasks = new Map();
 let tasksLoaded = null;
@@ -31,18 +32,30 @@ function normKey(url) {
 }
 
 /**
- * 资源身份：只看路径。查询串里的签名（微博 ssig/Expires、BBC 的 __gda__ 每次都变）、
- * 协议与 CDN 主机都不参与——同一份清单常常同时给出 http/https 两条、外加 akamai 与
- * cloudfront 两个镜像，算进身份就会把一份视频记成好几条。
- * 路径太短（只有域名根）时没有区分度，按不合并处理。
+ * 资源身份。查询串里的签名（微博的 ssig/Expires、BBC 的 __gda__ 每次取都变）、协议与
+ * 镜像主机都不参与——同一份清单常同时给出 http/https 两条，外加 akamai 与 cloudfront
+ * 两个镜像，把主机算进身份就会把一份视频记成好几条。
+ *
+ * 但路径本身要有区分度才敢跨主机合并：/media/video.mp4 这种通用路径两家站上都有，
+ * 合并了会把 A 站的地址换成 B 站的，下回来是另一个文件。所以只有路径里带长数字或
+ * 哈希段（视频 ID、UUID、时间戳）时忽略主机，其余仍按 origin 区分。
  */
+function pathIsUnique(p) {
+  // 长数字或哈希段（视频 ID、UUID、时间戳）是最可靠的区分依据
+  if (/[0-9a-f]{6,}/i.test(p)) return true;
+  // 深路径同样自带区分度：/usp/auth/vod/abc/vf_p0.ism/pc_hd_hls_master.m3u8 这类
+  // 不可能在两家无关的站上指向不同内容；/media/video.mp4 这种通用路径则不算
+  const segs = p.split('/').filter(Boolean);
+  return segs.length >= 4 && p.length >= 24;
+}
+
 function resourceKeyOf(url) {
   const s = String(url || '');
   if (s.startsWith('blob:')) return '';
   try {
     const u = new URL(s);
     if (u.pathname.length <= 1) return '';
-    return u.pathname;
+    return pathIsUnique(u.pathname) ? u.pathname : u.origin + u.pathname;
   } catch {
     return '';
   }
@@ -180,8 +193,16 @@ function diagSnapshot(tabId) {
 /* 媒体列表                                                            */
 /* ------------------------------------------------------------------ */
 
-async function getTabMap(tabId) {
-  if (!mediaByTab.has(tabId)) {
+/**
+ * 取标签页的媒体表。首次访问要从 session 存储恢复，这一等有几毫秒；而同一页面的多条
+ * 媒体常常同时到达（BBC 的 mediaselector 一次就给四条，播放器还会预取），若各自等各自
+ * 的加载再各自 mediaByTab.set，后建的那份会覆盖先建的，先到的条目就丢了——列表里只剩
+ * 最后一条。所以「加载中的那次」也要缓存，后来者共用同一个 promise。
+ */
+function getTabMap(tabId) {
+  const ready = mediaLoading.get(tabId);
+  if (ready) return ready;
+  const p = (async () => {
     let arr = [];
     try {
       const k = 'vf:tab:' + tabId;
@@ -191,8 +212,10 @@ async function getTabMap(tabId) {
     const m = new Map();
     for (const it of arr) m.set(normKey(it.url), it);
     mediaByTab.set(tabId, m);
-  }
-  return mediaByTab.get(tabId);
+    return m;
+  })();
+  mediaLoading.set(tabId, p);
+  return p;
 }
 
 async function persistTab(tabId) {
@@ -298,6 +321,7 @@ async function addMedia(tabId, patch) {
 
 function clearTab(tabId) {
   mediaByTab.delete(tabId);
+  mediaLoading.delete(tabId);
   diagByTab.delete(tabId);
   chrome.storage.session.remove('vf:tab:' + tabId).catch(() => {});
   updateBadge(tabId);
