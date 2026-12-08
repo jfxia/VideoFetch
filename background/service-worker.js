@@ -239,6 +239,10 @@ function isJunkItem(it) {
   // 每个再分两个 CDN），列表里于是堆出一排「DASH」，点下载要么是几份清单，
   // 要么签名已过期落得 0 字节。这类只留在诊断里，不进列表。
   if (it.type === 'dash') return true;
+  // 兜底：上游把清单判成了直链（type 是 file）时，地址与 mime 仍能认出来。
+  // 历史遗留数据走 list 时的清理也会被这里拦住。
+  if (/\.mpd(?:[?#]|$)/i.test(it.url)) return true;
+  if (it.mime && /dash\+xml/i.test(String(it.mime))) return true;
   if (it.type !== 'file') return false;
   const mt = String(it.mime || '').toLowerCase();
   if (/^image\//.test(mt)) return true;
@@ -391,8 +395,11 @@ function updateBadge(tabId) {
 
 function classify(url, contentType, contentLength) {
   const ct = (contentType || '').toLowerCase();
+  // 清单优先判定。.mpd 不一定配 application/dash+xml：有的 CDN 给
+  // application/octet-stream，有的干脆不给。落到下面「媒体扩展名」的分支它会被当成
+  // 一条可下的直链，下载下来是几 KB 的 XML。
+  if (/dash\+xml/i.test(ct) || /\.mpd(?:[?#]|$)/i.test(url)) return 'dash';
   if (HLS_MIME.test(ct)) return 'hls';
-  if (/dash\+xml/i.test(ct)) return 'dash';
   if (SEGMENT_EXT.test(url) && !/x-mpegurl/i.test(ct)) return null;
   if (ct === 'video/mp2t' || ct === 'video/iso.segment') return null;
   if (VIDEO_MIME.test(ct)) {

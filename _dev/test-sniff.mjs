@@ -691,5 +691,74 @@ console.log('\n[15] 通用路径不当成镜像，免得合出别人的内容');
   ok(hits.length === 2, '同一通用路径在不同主机上算两条', String(hits.length));
 }
 
+console.log('\n[16] mpd 配着 octet-stream 或没有 content-type，也不是可下的直链');
+{
+  const T = 50;
+  const fire = (href, headers) =>
+    fireHeaders({
+      url: href,
+      tabId: T,
+      type: 'xmlhttprequest',
+      frameId: 0,
+      initiator: 'https://news.example.com',
+      documentUrl: 'https://news.example.com/c',
+      responseHeaders: headers
+    });
+
+  // .mpd 不是所有 CDN 都配 application/dash+xml：有的给 octet-stream，有的干脆不给。
+  // 落到「按扩展名是媒体」那条分支，它就成了列表里可点的一条直链。
+  fire('https://cdn.example.net/dash/v9/index.mpd?token=1', [{ name: 'content-type', value: 'application/octet-stream' }]);
+  fire('https://cdn.example.net/dash/v9/second.mpd', []);
+  fire('https://cdn.example.net/dash/v9/index.mpd?token=2', [{ name: 'content-type', value: 'text/xml' }]);
+  await sleep(150);
+
+  const r = await fireMsg({ target: 'sw', type: 'list', tabId: T });
+  ok(
+    !r.items.some((i) => /\.mpd(?:[?#]|$)/.test(i.url)),
+    '三种 content-type 下 mpd 都不进列表',
+    r.items.map((i) => i.type + ':' + i.url).join(' | ')
+  );
+  ok(!r.items.some((i) => i.type === 'dash'), '也没有被标成 dash 的条目');
+}
+
+console.log('\n[17] BBC 文章页真实响应的形态（2026-12 抓取）');
+{
+  const T = 51;
+  const base =
+    'https://vod-dash-ww-live.akamaized.net/usp/auth/vod/piff_abr_full_hd/53da3d-p0ps1svz/vf_p0ps1svz_a736af67-754e-44e5-89ab-50cfeb7da391.ism';
+  const fire = (url, ct, len) =>
+    fireHeaders({
+      url,
+      tabId: T,
+      type: 'xmlhttprequest',
+      frameId: 0,
+      initiator: 'https://www.bbc.com',
+      documentUrl: 'https://www.bbc.com/zhongwen/articles/cm5y19lv475ko/simp',
+      responseHeaders: [
+        { name: 'content-type', value: ct },
+        { name: 'content-length', value: String(len) }
+      ]
+    });
+
+  // 页面真实的七条：一份 DASH 主清单、两条 .dash 的 init 段（640 / 687 字节，mime 是 VIDEO/MP4）、
+  // 四条 .m4s 分片。init 段正是「几百个字节」的来源，标签还会按扩展名显示成 DASH。
+  fire(base + '/pc_hd_abr_v2_dash_master.mpd?__gda__=1796746046_c802e19e', 'application/dash+xml', 5129);
+  fire(base + '/dash/vf_p0ps1svz_a736af67-754e-44e5-89ab-50cfeb7da391-video=1604000.dash?sid=5D7F', 'video/mp4', 687);
+  fire(base + '/dash/vf_p0ps1svz_a736af67-754e-44e5-89ab-50cfeb7da391-audio_eng=96000.dash?sid=5D7F', 'video/mp4', 640);
+  fire(base + '/dash/vf_p0ps1svz_a736af67-754e-44e5-89ab-50cfeb7da391-video=1604000-1.m4s?sid=5D7F', 'video/mp4', 1007789);
+  await sleep(160);
+
+  const r = await fireMsg({ target: 'sw', type: 'list', tabId: T });
+  ok(
+    r.items.length === 0,
+    '清单、init 段、分片一条都不进列表',
+    r.items.map((i) => i.type + ':' + i.url.slice(-36)).join(' | ')
+  );
+  ok(
+    r.diag.ignored.some((x) => /\.mpd/.test(x.url)),
+    '清单留在诊断里，排查时看得到'
+  );
+}
+
 console.log('\n========== ' + (fail ? 'FAILED' : 'PASSED') + ' ' + pass + '/' + (pass + fail) + ' ==========');
 process.exit(fail ? 1 : 0);
