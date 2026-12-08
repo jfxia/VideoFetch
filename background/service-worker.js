@@ -30,14 +30,19 @@ function normKey(url) {
   }
 }
 
-/** 资源身份：协议 + 主机 + 路径。查询串里的签名（微博 ssig/Expires 每次都变）不参与 */
+/**
+ * 资源身份：只看路径。查询串里的签名（微博 ssig/Expires、BBC 的 __gda__ 每次都变）、
+ * 协议与 CDN 主机都不参与——同一份清单常常同时给出 http/https 两条、外加 akamai 与
+ * cloudfront 两个镜像，算进身份就会把一份视频记成好几条。
+ * 路径太短（只有域名根）时没有区分度，按不合并处理。
+ */
 function resourceKeyOf(url) {
   const s = String(url || '');
   if (s.startsWith('blob:')) return '';
   try {
     const u = new URL(s);
     if (u.pathname.length <= 1) return '';
-    return u.origin + u.pathname;
+    return u.pathname;
   } catch {
     return '';
   }
@@ -206,6 +211,11 @@ const NON_MEDIA_EXT = /\.(?:jpe?g|png|gif|webp|avif|bmp|svg|ico|tiff?|heic|pdf|z
 function isJunkItem(it) {
   if (!it || !it.url) return true;
   if (NON_MEDIA_EXT.test(it.url)) return true;
+  // DASH 清单不是能下的媒体：扩展没有 DASH 解析器，直下只能得到一份几 KB 的 XML。
+  // 站点还会给同一个清单反复签发带时效签名的地址（BBC 一篇文章就有好几个视频、
+  // 每个再分两个 CDN），列表里于是堆出一排「DASH」，点下载要么是几份清单，
+  // 要么签名已过期落得 0 字节。这类只留在诊断里，不进列表。
+  if (it.type === 'dash') return true;
   if (it.type !== 'file') return false;
   const mt = String(it.mime || '').toLowerCase();
   if (/^image\//.test(mt)) return true;
@@ -245,7 +255,8 @@ async function addMedia(tabId, patch) {
       if (v.size && patch.size && Math.abs(v.size - patch.size) > Math.max(v.size, patch.size) * 0.01) continue;
       if (patch.mime && !v.mime) v.mime = patch.mime;
       if (patch.size && !v.size) v.size = patch.size;
-      v.url = patch.url;
+      // 镜像成对出现时后到的那条可能是 http：可用的 https 不退回明文
+      if (/^https:/i.test(patch.url) || !/^https:/i.test(v.url)) v.url = patch.url;
       v.ts = Date.now();
       await persistTab(tabId);
       notifyPopup();
@@ -421,6 +432,14 @@ chrome.webRequest.onHeadersReceived.addListener(
 
     if (!kind || tooSmall) {
       // 明确像媒体却没被采纳，留证供诊断
+      if (known) diagIgnored(rawTabId, url, ct, type);
+      return;
+    }
+
+    // DASH 清单（.mpd / application/dash+xml）不进列表：扩展不解析 DASH，
+    // 下下来只是一份 XML；同一清单还会因签名刷新、多 CDN 被记成好几条。
+    // 只留诊断，供排查「为什么这个站没有视频源」。
+    if (kind === 'dash') {
       if (known) diagIgnored(rawTabId, url, ct, type);
       return;
     }

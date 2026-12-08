@@ -220,6 +220,15 @@
   /* ---------------- 接口响应体嗅探 ---------------- */
   // 站点通常在播放前先用 API 拿到视频清单（X 的 video_info.variants 就是），
   // 从 JSON 里直接提取地址比等播放器请求更可靠。
+  //
+  // 接口的地址形态很杂：X 走 /i/api/graphql，BBC 走 open.live.bbc.co.uk/mediaselector，
+  // 还有些站把清单放在 /select/、/playlist、manifest 一类路径下。只认 graphql/api/.json
+  // 会把后面这些漏掉——BBC 的页面用 DASH 播放，HLS 地址只出现在 mediaselector 的响应里，
+  // 漏掉它，列表里就只剩一堆下不出东西的 DASH 清单。
+  function isApiJson(u) {
+    return /(graphql|\/api\/|\.json\b|mediaselector|\/select\/|playlist|manifest)/i.test(String(u || ''));
+  }
+
   function sniffJson(text) {
     try {
       if (!text || text.length > 4 * 1024 * 1024) return;
@@ -241,6 +250,9 @@
     if (/mpegurl|m3u/.test(m)) return 'hls';
     if (/\.m3u8?(?:[?#]|$)/i.test(url)) return 'hls';
     if (/dash\+xml/.test(m)) return 'dash';
+    // 资源计时通道拿不到 content-type，只能按地址认：.mpd 一律是清单，后台会拦掉，
+    // 归成 file 的话它会以「直链」的身份混进列表（下载只得到一份 XML）
+    if (/\.mpd(?:[?#]|$)/i.test(url)) return 'dash';
     return 'file';
   }
 
@@ -263,7 +275,7 @@
               var ct = res.headers.get('content-type') || '';
               if (ct && url) report(url, { mime: ct.split(';')[0], type: guessType(url, ct), via: 'fetch' });
               // 接口 JSON 里常带视频清单，顺带扒一遍（只处理 API 类请求，避免无谓开销）
-              if (res.ok && /json/i.test(ct) && url && /(graphql|\/api\/|\.json\b)/i.test(url)) {
+              if (res.ok && /json/i.test(ct) && url && isApiJson(url)) {
                 var cl = parseInt(res.headers.get('content-length') || '0', 10);
                 if (!cl || cl < 4 * 1024 * 1024) res.clone().text().then(sniffJson, function () {});
               }
@@ -297,7 +309,7 @@
             try {
               var ct = self.getResponseHeader('content-type') || '';
               if (ct) report(self.__vfUrl, { mime: ct.split(';')[0], type: guessType(self.__vfUrl, ct), via: 'xhr' });
-              if (/json/i.test(ct) && /(graphql|\/api\/|\.json\b)/i.test(self.__vfUrl || '')) {
+              if (/json/i.test(ct) && isApiJson(self.__vfUrl || '')) {
                 try {
                   if (self.responseType === '' || self.responseType === 'text') {
                     if (typeof self.responseText === 'string') sniffJson(self.responseText);

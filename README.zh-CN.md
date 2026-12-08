@@ -148,18 +148,19 @@ node _dev/test-engine.mjs       #  64  引擎全流程（mock chrome API）
 node _dev/test-merge.mjs        #  41  fMP4 音轨合并
 node _dev/test-popup.mjs        # 132  源列表、档位选择、任务卡按钮、失败重试、列表高度
 node _dev/test-settings.mjs     #  84  子目录规整、设置读写、词表对齐、写自定义文件夹
-node _dev/test-sniff.mjs        #  71  后台嗅探、归属、角标、重试与按页归属
-node _dev/test-inject.mjs       #  36  页面 hook（vm 沙箱）
+node _dev/test-sniff.mjs        #  79  后台嗅探、归属、角标、重试、按页归属、DASH 过滤
+node _dev/test-inject.mjs       #  39  页面 hook（vm 沙箱）、接口 JSON 扫描
 node _dev/test-referer.mjs      #  23  防盗链决策（假 fetch）
 node _dev/test-pause.mjs        # 116  暂停 / 继续 / 快照保存 / 失败后断点续传
 node _dev/test-store.mjs        #  25  临时存储与清理（内存版 OPFS）
 ```
 
-合计 630 项断言。右侧数字为该套件的断言条数。夹具为 ffmpeg 生成的真实媒体，另有一组取自线上 HLS 的 CMAF 分片，用于覆盖「分离音轨合并」这条路径。
+合计 641 项断言。右侧数字为该套件的断言条数。夹具为 ffmpeg 生成的真实媒体，另有一组取自线上 HLS 的 CMAF 分片，用于覆盖「分离音轨合并」这条路径。
 
 ## 已知限制
 
 - **不支持 DRM**：Widevine、FairPlay 与 `SAMPLE-AES` 加密流会返回错误
+- **不支持 DASH 清单**：`.mpd` / `application/dash+xml` 的条目不会列出，下载它只能得到一份 XML。站点同时提供 HLS 时按 HLS 列出；只提供 DASH 的页面依靠 blob 录制
 - **HEVC 与 AC3 的 TS 流**：这类流降级保存为 `.ts`，因为 mux.js 只支持 H.264 与 AAC / MP3
 - **blob 录制只捕获已播放的部分**，不提供暂停。数据写入浏览器为站点分配的私有磁盘区，大小不再有实际上限（受浏览器磁盘配额约束），老环境不支持该磁盘区时退回内存模式并保留约 400 MB 上限
 - **直播必须手动停止**：未点击「停止并保存」会持续录制。暂停直播意味着未录到的部分无法补回

@@ -395,5 +395,39 @@ console.log('\n[10] 换路由通报与去重集合重置');
   ok(events.filter((e) => e.kind === 'media').length === 2, '换路由后去重集合重置，能再报一次');
 }
 
+/* ---------- [11] mediaselector 一类接口：清单藏在 JSON 里 ---------- */
+console.log('\n[11] mediaselector 接口里的 m3u8');
+{
+  events.length = 0;
+  perfEntries.length = 0; // 别让上个用例的资源计时段串过来
+  const ctx = makeCtx(async () =>
+    jsonResponse({
+      media: [
+        {
+          kind: 'video',
+          type: 'video/mp4',
+          encoding: 'h264',
+          connection: [
+            { transferFormat: 'hls', protocol: 'https', href: 'https://vod-hls.example.net/usp/auth/vod/abc/vf_p0.ism/pc_hd_hls_master.m3u8?__gda__=1796743811_aaa' },
+            { transferFormat: 'dash', protocol: 'https', href: 'https://vod-dash.example.net/usp/auth/vod/abc/vf_p0.ism/pc_hd_dash_master.mpd?__gda__=1796743811_bbb' }
+          ]
+        }
+      ]
+    })
+  );
+  vm.runInContext(readFileSync(new URL('../content/inject.js', import.meta.url), 'utf8'), ctx);
+  // 地址里没有 /api/、没有 .json，只有 /mediaselector/ 与 /format/json/
+  await ctx.fetch(
+    'https://open.live.bbc.co.uk/mediaselector/6/select/version/3.0/mediaset/pc/cvid/urn:bbc:pips:pid:p0ps1svz/format/json/cors/1?sid=X'
+  );
+  await sleep(30);
+
+  const urls = events.filter((e) => e.kind === 'media').map((e) => e.data.url);
+  ok(urls.some((u) => /pc_hd_hls_master\.m3u8/.test(u)), '从 mediaselector 响应里提取到 HLS 主清单');
+  const hls = events.find((e) => e.kind === 'media' && /m3u8/.test(e.data.url));
+  ok(hls && hls.data.type === 'hls', '标为 hls', hls && hls.data.type);
+  ok(!urls.some((u) => /\.mpd/.test(u)), 'DASH 清单不在页面侧上报');
+}
+
 console.log('\n========== ' + (fail ? 'FAILED' : 'PASSED') + ' ' + pass + '/' + (pass + fail) + ' ==========');
 process.exit(fail ? 1 : 0);

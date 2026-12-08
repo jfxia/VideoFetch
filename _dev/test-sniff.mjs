@@ -566,5 +566,78 @@ console.log('\n[11] 视频源只保留当前页面');
   ok((await listOf('https://other.test/z')).items.length === 1, '子框架换路由不影响主页面');
 }
 
+console.log('\n[12] DASH 清单不进列表，只留在诊断里');
+{
+  const T = 46;
+  const mpd = (path, token) =>
+    fireHeaders({
+      url: `https://vod-dash.example.net/usp/auth/vod/${path}/index.mpd?__gda__=${token}`,
+      tabId: T,
+      type: 'xmlhttprequest',
+      frameId: 0,
+      initiator: 'https://news.example.com',
+      documentUrl: 'https://news.example.com/a',
+      responseHeaders: [
+        { name: 'content-type', value: 'application/dash+xml' },
+        { name: 'content-length', value: '5129' }
+      ]
+    });
+
+  // 一段新闻里嵌了几个视频，每个再各有两个 CDN 地址——正是 BBC 页面上那一排「DASH」
+  mpd('v1', '111aaa');
+  mpd('v1', '222bbb');
+  mpd('v2', '333ccc');
+  mpd('v3', '444ddd');
+  await sleep(160);
+
+  const r = await fireMsg({ target: 'sw', type: 'list', tabId: T });
+  ok(r.items.filter((i) => i.type === 'dash').length === 0, 'DASH 条目一条都不进列表');
+  ok(!r.items.some((i) => /\.mpd(?:[?#]|$)/.test(i.url)), '按地址也查不到 mpd');
+  ok(
+    r.diag.ignored.filter((x) => /\.mpd/.test(x.url)).length >= 3,
+    '诊断里能查到被忽略的清单',
+    'count=' + r.diag.ignored.filter((x) => /\.mpd/.test(x.url)).length
+  );
+  ok(!lastBadge(T), '红点不为 DASH 计数', 'text=' + JSON.stringify(lastBadge(T)));
+
+  // 页面注入通道上报的 DASH 同样拦掉
+  await fireMsg(
+    { target: 'sw', type: 'page-media', items: [{ url: 'https://cdn.example.net/other/index.mpd', type: 'dash', mime: 'application/dash+xml' }] },
+    { tab: { id: T, url: 'https://news.example.com/a' }, frameId: 0 }
+  );
+  await sleep(60);
+  const r2 = await fireMsg({ target: 'sw', type: 'list', tabId: T });
+  ok(!r2.items.some((i) => /\.mpd/.test(i.url)), '注入通道上报的 DASH 也不进列表');
+}
+
+console.log('\n[13] 同一份清单的多个镜像只留一条');
+{
+  const T = 47;
+  const P = '/usp/auth/vod/abc/vf_p0.ism/pc_hd_abr_v2_hls_master.m3u8';
+  const fire = (href) =>
+    fireHeaders({
+      url: href,
+      tabId: T,
+      type: 'xmlhttprequest',
+      frameId: 0,
+      initiator: 'https://news.example.com',
+      documentUrl: 'https://news.example.com/a',
+      responseHeaders: [{ name: 'content-type', value: 'application/vnd.apple.mpegurl' }]
+    });
+
+  // mediaselector 一次就给出四条：两个 CDN 各一条 http、一条 https
+  fire('http://vod-hls-a.example.net' + P + '?__gda__=1');
+  fire('https://vod-hls-a.example.net' + P + '?__gda__=1');
+  fire('http://vod-hls-b.example.net' + P + '?Policy=x');
+  fire('https://vod-hls-b.example.net' + P + '?Policy=y');
+  await sleep(150);
+
+  const r = await fireMsg({ target: 'sw', type: 'list', tabId: T });
+  const hits = r.items.filter((i) => i.url.includes('pc_hd_abr_v2_hls_master.m3u8'));
+  ok(hits.length === 1, '两个 CDN、http/https 共四条合并成一条', String(hits.length));
+  ok(hits[0] && /^https:/.test(hits[0].url), '留下的是 https 地址', hits[0] && hits[0].url);
+  ok(lastBadge(T) === '1', '红点只算一个视频', 'text=' + lastBadge(T));
+}
+
 console.log('\n========== ' + (fail ? 'FAILED' : 'PASSED') + ' ' + pass + '/' + (pass + fail) + ' ==========');
 process.exit(fail ? 1 : 0);

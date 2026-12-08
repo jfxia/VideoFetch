@@ -144,18 +144,19 @@ node _dev/test-engine.mjs       #  64  full engine runs against a mocked chrome 
 node _dev/test-merge.mjs        #  41  fMP4 audio merging
 node _dev/test-popup.mjs        # 132  source list, quality picker, task buttons, retry, list height
 node _dev/test-settings.mjs     #  84  subfolder normalisation, settings, i18n, custom folder writing
-node _dev/test-sniff.mjs        #  71  background sniffing, attribution, the badge, retry and per-page scope
-node _dev/test-inject.mjs       #  36  page hooks in a VM sandbox
+node _dev/test-sniff.mjs        #  79  background sniffing, attribution, the badge, retry, per-page scope, DASH filtering
+node _dev/test-inject.mjs       #  39  page hooks in a VM sandbox, API JSON scanning
 node _dev/test-referer.mjs      #  23  referer decisions against a fake fetch
 node _dev/test-pause.mjs        # 116  pause / resume / snapshot saving / retry from a kept breakpoint
 node _dev/test-store.mjs        #  25  staging and cleanup against an in-memory OPFS
 ```
 
-630 assertions in total. The number on the right of each suite is its assertion count. The fixtures are real media generated with ffmpeg, plus one CMAF set taken from a live HLS feed to cover the split-audio path.
+641 assertions in total. The number on the right of each suite is its assertion count. The fixtures are real media generated with ffmpeg, plus one CMAF set taken from a live HLS feed to cover the split-audio path.
 
 ## Known limits
 
 - **No DRM support**: Widevine, FairPlay and `SAMPLE-AES` streams return an error
+- **No DASH manifests**: `.mpd` / `application/dash+xml` entries are not listed, because downloading one only yields the XML. Sites that offer HLS as well are listed by their HLS playlist; pages that ship DASH only fall back to blob recording
 - **HEVC and AC3 in TS**: these are saved as `.ts`, because mux.js handles only H.264 with AAC / MP3
 - **Blob recording captures what has played** and cannot be paused. The data goes to the browser's private disk area for the site, so size is no longer capped in practice (browser disk quota applies). Environments without that area fall back to memory with an about 400 MB cap
 - **A live stream needs a manual stop**: recording runs until **Stop & save** is pressed. Pausing a live task loses whatever was not captured
