@@ -416,7 +416,14 @@ function groupKeyOf(item) {
     const x = new URL(item.url);
     const seg = x.pathname.split('/').filter(Boolean);
     for (let i = 0; i < seg.length; i++) {
+      // 长数字是最常见的视频 ID（微博、头条）
       if (/^\d{8,}$/.test(seg[i])) return x.hostname + '/' + seg[i];
+      // UUID：CNN 这类 DASH 播放器把同一个视频的视频轨与音轨拆进 /v/ 与 /a/
+      // 两个目录（v1..v6.mp4 与 a1.mp4），路径里唯一共有的是这串 UUID。
+      // 不按它聚类，一个视频会摊成七八张一模一样的卡。
+      if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(seg[i])) {
+        return x.hostname + '/' + seg[i].toLowerCase();
+      }
     }
   } catch (e) {}
   return item.url;
@@ -469,6 +476,8 @@ const PLAYLIST_MIME = /mpegurl|m3u|dash\+xml/i;
  */
 function isAudioOnly(item) {
   if (!item || item.type === 'blob') return false;
+  // DASH 分轨里被标出来的音轨（见 renderSources 里的 /v/ 与 /a/ 判定）
+  if (item.audioLane) return true;
   const mime = String(item.mime || '');
   if (/^audio\//i.test(mime) && !PLAYLIST_MIME.test(mime)) return true;
   const p = urlPathOf(item.url);
@@ -610,11 +619,15 @@ function buildOptions(group) {
       const sz = sizeOfItem(it);
       const size = sz ? ' · ' + fmtSize(sz) : '';
       opts.push({
-        label: (h ? h + 'p' : t('tag.direct')) + ' · ' + ext + size,
+        label:
+          (it.audioLane ? t('tag.audio') : h ? h + 'p' : t('tag.direct')) +
+          ' · ' + ext + size +
+          (it.audioPartner ? ' · ' + t('opt.mux') : ''),
         item: it,
         variant: null,
         height: h,
-        rank: 2
+        // 音轨垫底：只有当用户明确要声音时才该选它
+        rank: it.audioLane ? 4 : 2
       });
     }
   }
@@ -630,6 +643,7 @@ function tagOfOption(opt) {
     const p = probeCache.get(it.url);
     return p && p.ok && p.live ? ['live', t('tag.live')] : ['hls', 'HLS'];
   }
+  if (it.audioLane) return ['file', t('tag.audio')];
   if (/audio\//i.test(it.mime || '')) return ['file', t('tag.audio')];
   const ext = ((/\.([a-z0-9]{2,4})(?:[?#]|$)/i.exec(it.url) || [])[1] || '').toUpperCase();
   return ['file', ext || t('tag.direct')];
@@ -715,6 +729,34 @@ function renderSources() {
     g.items.push(it);
     if ((it.ts || 0) > g.ts) g.ts = it.ts || 0;
   }
+  // 分轨站点把视频与音频拆成两条流，音频那路往往也是 video/mp4、文件名里也不带
+  // audio 字样（`v6.mp4` 与 `a1.mp4`），mime 与命名两条判据都失效。
+  // 判据只看文件名本身：同组里既然出现了 videoN / vN 这种视频轨，audioN / aN 就是
+  // 它的音轨。不按目录名判断——`/a/` 在不少站点只是 assets 的缩写，照目录判会把
+  // 正常视频标成音轨。
+  const laneName = (p) => p.split('/').pop() || '';
+  // 名字开头是 video/v 或 audio/a，后面紧跟分隔符、数字或扩展名，才算某一路。
+  // 这样 v6 / video1 / v1080p / video_1080 / video_1280x720 / audio-128k 都认得出，
+  // 而 variety / ad-1 / atmos 这类正常文件名不会被误判。
+  const laneOf = (name) => {
+    if (!/\.(?:mp4|m4v)$/i.test(name)) return '';
+    if (/^(?:video|v)(?:[-_.]|\d|\.)/i.test(name)) return 'v';
+    if (/^(?:audio|a)(?:[-_.]|\d|\.)/i.test(name)) return 'a';
+    return '';
+  };
+  for (const it of items) delete it.audioPartner;
+  for (const g of groups) {
+    const lanes = g.items.map((i) => laneOf(laneName(urlPathOf(i.url))));
+    if (!lanes.includes('v')) continue;
+    g.items.forEach((it, i) => {
+      if (lanes[i] === 'a') it.audioLane = true;
+    });
+    // 视频轨自己不带声音，选它时把配对音轨一起交出去，由引擎下完合并
+    const audio = g.items.find((i) => i.audioLane);
+    if (!audio) continue;
+    for (const it of g.items) if (!it.audioLane) it.audioPartner = audio.url;
+  }
+
   for (const g of groups) g.options = buildOptions(g);
 
   // 同页出现多张同名卡片（title 相同，或都没名字只剩同一个 host）时，
@@ -732,6 +774,10 @@ function renderSources() {
     const aBlob = a.items.every((x) => x.type === 'blob') ? 1 : 0;
     const bBlob = b.items.every((x) => x.type === 'blob') ? 1 : 0;
     if (aBlob !== bBlob) return aBlob - bBlob; // 录制流垫底，优先给可直接下载的地址
+    // 分轨（视频与音频拆成两条流）排在完整源后面：能一整条下完且自带声音的优先
+    const aSplit = a.items.some((x) => x.audioLane) ? 1 : 0;
+    const bSplit = b.items.some((x) => x.audioLane) ? 1 : 0;
+    if (aSplit !== bSplit) return aSplit - bSplit;
     return b.ts - a.ts;
   });
 
@@ -808,7 +854,10 @@ function groupCard(group, opts = {}) {
 
   const meta = el('div', 'meta');
   meta.appendChild(el('span', null, hostOf(first.url)));
-  if (group.options.length > 1) meta.appendChild(el('span', 'dot', t('quality.count', { n: group.options.length })));
+  // 分轨里那条音频不是"清晰度"，不该算进档位数
+  const splitCount = group.options.filter((o) => o.item.audioLane).length;
+  const qualityCount = group.options.length - splitCount;
+  if (qualityCount > 1) meta.appendChild(el('span', 'dot', t('quality.count', { n: qualityCount })));
   const dur = durationOf(group);
   if (dur) meta.appendChild(el('span', 'dot', fmtDuration(dur)));
   const idm = /\/(\d{8,})(?:\/|$)/.exec(first.url);
@@ -829,6 +878,9 @@ function groupCard(group, opts = {}) {
     if (tail) meta.appendChild(el('span', 'dot', tail));
   }
   if (audioOnly) meta.appendChild(el('span', 'dot', t('meta.audioOnly')));
+  // 视频与音频是两条流：选了视频档位下到的成片本来没有声音，
+  // 但配对音轨在的话引擎会自己合进去，提示要说清是哪一种
+  if (splitCount) meta.appendChild(el('span', 'dot', group.items.some((i) => i.audioPartner) ? t('meta.splitMux') : t('meta.split')));
   if (opt.item.type === 'blob') {
     const bi = blobInfo.get(opt.item.recId);
     meta.appendChild(el('span', 'dot', bi && bi.bytes ? t('meta.recorded', { size: fmtSize(bi.bytes) }) : t('meta.waitPlay')));
@@ -902,7 +954,6 @@ function groupCard(group, opts = {}) {
 
 async function startDownload(item, variant, variantUri) {
   const kind = item.type === 'hls' ? 'hls' : item.type === 'blob' ? 'blob' : 'file';
-
   if (kind === 'blob') {
     const r = await send({ target: 'sw', type: 'blob-info', tabId, frameId: item.frameId, recId: item.recId });
     if (!r || !r.ok) {
@@ -934,7 +985,9 @@ async function startDownload(item, variant, variantUri) {
     recId: item.recId || null,
     mime: item.mime || '',
     variant: v,
-    variantUri: kind === 'hls' ? (variantUri || '') : ''
+    variantUri: kind === 'hls' ? (variantUri || '') : '',
+    // 分轨站点：这条视频轨没有声音，把配对音轨交给引擎，下完自动合并
+    audioUrl: kind === 'file' ? item.audioPartner || '' : ''
   });
 
   if (!r || !r.ok) {

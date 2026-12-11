@@ -3,7 +3,7 @@
  * mock 掉 chrome.* API，直接跑真实下载引擎的全部流程：
  *   HLS 点播 / 直链多线程 / AES 加密 / 直播停止保存
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { parsePlaylist } from '../lib/m3u8.js';
 import { Assembler } from '../lib/remux.js';
@@ -57,6 +57,8 @@ const muxCode = readFileSync(new URL('../vendor/mux.min.js', import.meta.url), '
 new Function(muxCode)();
 
 await import('../offscreen/engine.js');
+// 合并的体积闸门是纯函数，单独取出来验边界
+const { MUX_MAX_BYTES, muxTooBig } = await import('../offscreen/engine.js');
 
 
 /** ffmpeg 全量解码：退出码为 0 且 stderr 无输出才算干净 */
@@ -429,6 +431,82 @@ console.log('\n[E13] 并发任务：两条任务各自上报（节流不互相�
   fire({ target: 'offscreen', type: 'cancel', taskId: 'cc1' });
   fire({ target: 'offscreen', type: 'cancel', taskId: 'cc2' });
   await new Promise((r) => setTimeout(r, 400));
+}
+
+/* ---------- E14. 分轨直链：视频轨 + 配对音轨合成一条带声音的成片 ---------- */
+console.log('\n[E14] 分轨直链：下载视频轨时自动合并配对音轨');
+{
+  // 站点把画面与声音拆成两条独立的 fMP4（CNN 的 /v/xxx/v6.mp4 与 /a/xxx/a1.mp4），
+  // 只下视频那条，成片是没有声音的。现场造一对同源素材。
+  const dir = '_dev/media/sep';
+  mkdirSync(dir, { recursive: true });
+  const gen = (out, args) => execFileSync('ffmpeg', ['-y', '-v', 'error', ...args, out]);
+  gen(dir + '/v.mp4', [
+    '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=25', '-t', '6',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast',
+    '-movflags', '+frag_keyframe+empty_moov+default_base_moof'
+  ]);
+  gen(dir + '/a.mp4', [
+    '-f', 'lavfi', '-i', 'sine=frequency=440:duration=6',
+    '-c:a', 'aac', '-b:a', '96k',
+    '-movflags', '+frag_keyframe+empty_moov+default_base_moof'
+  ]);
+
+  start({
+    id: 'mux', kind: 'file', url: BASE + 'sep/v.mp4', audioUrl: BASE + 'sep/a.mp4',
+    title: '分轨合并', pageUrl: BASE
+  });
+  const u = await waitState('mux');
+  ok(u.status === 'done', '任务完成', u.error || '');
+  ok(u.audioMerged === true, '标记为已合并音轨', 'audioMerged=' + u.audioMerged);
+  ok(u.hasAudio === true, '标记含音轨', 'hasAudio=' + u.hasAudio);
+  ok(u.outputExt === 'mp4', '输出 mp4', u.outputExt);
+
+  const sz = await saveCaptured('eng-pair.mp4');
+  const types = execFileSync(
+    'ffprobe',
+    ['-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', '_dev/eng-pair.mp4'],
+    { encoding: 'utf8' }
+  ).trim().split('\n').map((x) => x.replace(/\r/g, '')).filter(Boolean);
+  ok(types.includes('video') && types.includes('audio'), '成片同时含视频与音频轨', types.join('|'));
+  ok(sz > 0, '落地字节数 ' + sz + 'B');
+
+  const adur = parseFloat(execFileSync(
+    'ffprobe',
+    ['-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=duration', '-of', 'csv=p=0', '_dev/eng-pair.mp4'],
+    { encoding: 'utf8' }
+  ).trim() || '0');
+  ok(adur > 5.5, '音频时长 ' + adur.toFixed(2) + 's（源 6s）');
+
+  const err = decodeClean('_dev/eng-pair.mp4');
+  ok(!err, '完整解码无报错' + (err ? '：' + err.slice(0, 160) : ''));
+
+  // 音轨地址不是 fMP4（这里给一段 TS）时不能拼坏文件：保留视频轨，任务照常完成
+  start({
+    id: 'muxbad', kind: 'file', url: BASE + 'sep/v.mp4', audioUrl: BASE + 'ts/seg000.ts',
+    title: '音轨不合规', pageUrl: BASE
+  });
+  const b = await waitState('muxbad');
+  ok(b.status === 'done', '音轨结构不对时仍完成下载', b.error || '');
+  ok(b.audioMerged !== true, '不会谎报合并成功', 'audioMerged=' + b.audioMerged);
+  await saveCaptured('eng-pair-bad.mp4');
+  const badTypes = execFileSync(
+    'ffprobe',
+    ['-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'csv=p=0', '_dev/eng-pair-bad.mp4'],
+    { encoding: 'utf8' }
+  ).trim().split('\n').map((x) => x.replace(/\r/g, '')).filter(Boolean);
+  ok(badTypes.length === 1 && badTypes[0] === 'video', '退化成原来的视频轨', badTypes.join('|'));
+}
+
+/* ---------- E15. 合并的体积闸门 ---------- */
+console.log('\n[E15] 体积闸门：大文件不硬合并，避免撑爆内存');
+{
+  ok(typeof MUX_MAX_BYTES === 'number' && MUX_MAX_BYTES > 0, '上限是个正数', String(MUX_MAX_BYTES));
+  ok(!muxTooBig(10 * 1048576, 2 * 1048576), '普通视频照常合并', '12MB');
+  ok(!muxTooBig(MUX_MAX_BYTES, 0), '刚好等于上限仍合并', String(MUX_MAX_BYTES));
+  ok(muxTooBig(MUX_MAX_BYTES + 1, 0), '超出一字节就不合并', String(MUX_MAX_BYTES + 1));
+  ok(muxTooBig(MUX_MAX_BYTES - 1048576, 2 * 1048576), '视频与音轨合计超限也不合并', '合计超限');
+  ok(!muxTooBig(undefined, undefined), '大小未知时不拦（按 0 算）');
 }
 
 console.log('\n========== ' + pass + ' passed, ' + fail + ' failed ==========');

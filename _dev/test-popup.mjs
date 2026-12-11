@@ -865,5 +865,224 @@ console.log('\n[13] 列表高度：三个视图共用一个上限');
   reset();
 }
 
+console.log('\n[14] DASH 分轨：同一 UUID 聚成一张卡，音轨单独标出');
+{
+  // CNN 的视频页：播放器走 DASH，同一个视频的视频轨与音轨拆在 /v/ 与 /a/ 两个
+  // 目录下，各给 6 档 + 1 条；路径里唯一共有的是那串 UUID。不按 UUID 聚类，
+  // 一页能摊出七八张一模一样的卡。
+  const U = 'https://cf.apac-free.prd.media.cnn.com/global/4c2c76c3-3406-58b6-a802-e80db3f85d34/';
+  const mk = (path, size, n) => ({
+    id: 'd' + n,
+    url: U + path + '?CMCD=bl%3D' + n * 1000 + '%2Cbr%3D459',
+    type: 'file',
+    mime: 'video/mp4',
+    size,
+    title: '古代手印的秘密',
+    host: 'cf.apac-free.prd.media.cnn.com',
+    frameId: 0,
+    from: 'network',
+    ts: Date.now() - n * 10
+  });
+  const rows = [
+    mk('v/3_385bd6/v1.mp4', 7698439, 1),
+    mk('v/3_385bd6/v2.mp4', 6100000, 2),
+    mk('v/3_385bd6/v3.mp4', 5200000, 3),
+    mk('v/3_385bd6/v4.mp4', 4600000, 4),
+    mk('v/3_385bd6/v5.mp4', 4100000, 5),
+    mk('v/3_385bd6/v6.mp4', 3754691, 6),
+    mk('a/3_6c0cff/a1.mp4', 894620, 7),
+    // ld+json 里的完整源（含 AAC），路径里没有 UUID 段，自成一卡
+    {
+      id: 'full',
+      url: 'https://clips-mp4-aka.warnermediacdn.com/cnn/clips/2026-11/2437244-a1892cfe5b4e4c8bb1e0196e4eb665c0/mp4/x-1920x1080_8000k.mp4',
+      type: 'file',
+      mime: 'video/mp4',
+      size: 114193716,
+      title: '古代手印的秘密',
+      host: 'clips-mp4-aka.warnermediacdn.com',
+      frameId: 0,
+      from: 'ldjson',
+      ts: Date.now()
+    }
+  ];
+  vm.runInContext(`items = ${JSON.stringify(rows)}`, ctx);
+  vm.runInContext('renderSources()', ctx);
+  const cards = nodes.get('src-list').children;
+  ok(cards.length === 2, '七条分轨收敛成一张，完整源另成一张', String(cards.length));
+
+  const dashCard = cards.find((c) => textOf(c).indexOf('cf.apac-free') >= 0);
+  const fullCard = cards.find((c) => c !== dashCard);
+  ok(!!dashCard && !!fullCard, '两张卡分别是 DASH 分轨与完整源');
+  ok(/108\.9 MB/.test(textOf(fullCard)), '完整源卡片显示整片体积', textOf(fullCard));
+
+  const ops = dashCard.children[dashCard.children.length - 1];
+  const sel = ops.children.find((c) => c.tagName === 'select');
+  ok(!!sel && sel.children.length === 7, '分轨卡片的下拉有 7 个选项（6 视频 + 1 音频）',
+    sel ? String(sel.children.length) : 'no select');
+
+  const labels = sel ? sel.children.map((o) => o.textContent) : [];
+  if (!labels.length) labels.push('');
+  ok(labels[0].indexOf('音频') < 0, '第一条是视频轨', labels[0]);
+  ok(/音频/.test(labels[labels.length - 1]), '音频轨垫底并标出', labels[labels.length - 1]);
+  ok(/873\.7 KB/.test(labels[labels.length - 1]), '音频轨带自己的体积', labels[labels.length - 1]);
+
+  // 换到音频轨：卡片标签跟着变成「音频」，避免用户以为下到的是视频
+  if (sel) {
+    sel.value = String(sel.children.length - 1);
+    await sel.dispatch('change');
+  }
+  ok(/音频/.test(textOf(dashCard)), '选中音频轨后卡片标签同步', textOf(dashCard));
+
+  // 另一页的两个视频各有自己的 UUID：不能被并成一张
+  const V2 = [
+    {
+      id: 'p1', url: U.replace('4c2c76c3-3406-58b6-a802-e80db3f85d34', '11111111-2222-3333-4444-555555555555') + 'v/1_aaa/v1.mp4',
+      type: 'file', mime: 'video/mp4', size: 3000000, title: '视频甲', host: 'cf.apac-free.prd.media.cnn.com', frameId: 0, from: 'network', ts: Date.now()
+    },
+    {
+      id: 'p2', url: U.replace('4c2c76c3-3406-58b6-a802-e80db3f85d34', '99999999-8888-7777-6666-555555555555') + 'v/1_bbb/v1.mp4',
+      type: 'file', mime: 'video/mp4', size: 4000000, title: '视频乙', host: 'cf.apac-free.prd.media.cnn.com', frameId: 0, from: 'network', ts: Date.now()
+    }
+  ];
+  vm.runInContext(`items = ${JSON.stringify(V2)}`, ctx);
+  vm.runInContext('renderSources()', ctx);
+  ok(nodes.get('src-list').children.length === 2, '不同 UUID 的视频各自成卡',
+    String(nodes.get('src-list').children.length));
+
+  // ---- 音轨判据不能看目录名 ----
+  // 同组里既有 /v/ 又有 /a/ 目录、但文件名都是普通名字：`/a/` 在不少站点只是
+  // assets 的缩写，照目录判会把一个正常视频标成音轨。
+  const UB = 'https://cdn.assets-example.com/11111111-2222-3333-4444-555555555555/';
+  const assets = [
+    { id: 'x1', url: UB + 'v/hd/clip.mp4', type: 'file', mime: 'video/mp4', size: 800000, title: '普通视频', host: 'cdn.assets-example.com', frameId: 0, from: 'network', ts: Date.now() },
+    { id: 'x2', url: UB + 'a/hd/clip.mp4', type: 'file', mime: 'video/mp4', size: 900000, title: '普通视频', host: 'cdn.assets-example.com', frameId: 0, from: 'network', ts: Date.now() - 10 }
+  ];
+  vm.runInContext(`items = ${JSON.stringify(assets)}`, ctx);
+  vm.runInContext('renderSources()', ctx);
+  const assetsCard = nodes.get('src-list').children[0];
+  ok(nodes.get('src-list').children.length === 1, '/v/ 与 /a/ 目录下的文件同组', String(nodes.get('src-list').children.length));
+  ok(!/音频/.test(textOf(assetsCard)), '文件名不说明是音轨时，/a/ 目录不算数', textOf(assetsCard));
+
+  // 另一种常见命名：video1.mp4 与 audio1.mp4 放在一起
+  const U3 = 'https://cdn.split-example.com/store/22222222-3333-4444-5555-666666666666/';
+  const named = [
+    { id: 'y1', url: U3 + 'video1.mp4', type: 'file', mime: 'video/mp4', size: 5000000, title: '命名分轨', host: 'cdn.split-example.com', frameId: 0, from: 'network', ts: Date.now() },
+    { id: 'y2', url: U3 + 'audio1.mp4', type: 'file', mime: 'video/mp4', size: 300000, title: '命名分轨', host: 'cdn.split-example.com', frameId: 0, from: 'network', ts: Date.now() - 10 }
+  ];
+  vm.runInContext(`items = ${JSON.stringify(named)}`, ctx);
+  vm.runInContext('renderSources()', ctx);
+  ok(/音频/.test(textOf(nodes.get('src-list').children[0])), 'video/audio 命名同样认得出音轨',
+    textOf(nodes.get('src-list').children[0]));
+
+  // 单独一条 a1.mp4、没有视频轨兄弟时，不当音轨（可能只是它自己那一路）
+  vm.runInContext(`items = ${JSON.stringify([
+    { id: 'z1', url: 'https://cdn.lonely.com/media/33333333-4444-5555-6666-777777777777/a1.mp4', type: 'file', mime: 'video/mp4', size: 700000, title: '孤零零一条', host: 'cdn.lonely.com', frameId: 0, from: 'network', ts: Date.now() }
+  ])}`, ctx);
+  vm.runInContext('renderSources()', ctx);
+  ok(!/音频/.test(textOf(nodes.get('src-list').children[0])), '没有视频轨兄弟时不标音轨',
+    textOf(nodes.get('src-list').children[0]));
+}
+
+console.log('\n[15] 分轨直链：选视频轨时把配对音轨一起带上');
+{
+  const U = 'https://gcp.apac-free.prd.media.max.com/global/4c2c76c3-3406-58b6-a802-e80db3f85d34/';
+  const AUD = U + 'a/3_6c0cff/a1.mp4';
+  const rows = [
+    { id: 'q1', url: U + 'v/3_385bd6/v6.mp4', type: 'file', mime: 'video/mp4', size: 50264832, title: '洞穴壁画', host: 'gcp.apac-free.prd.media.max.com', frameId: 0, from: 'network', ts: Date.now() },
+    { id: 'q2', url: U + 'v/3_385bd6/v0.mp4', type: 'file', mime: 'video/mp4', size: 17825792, title: '洞穴壁画', host: 'gcp.apac-free.prd.media.max.com', frameId: 0, from: 'network', ts: Date.now() - 10 },
+    { id: 'q3', url: AUD, type: 'file', mime: 'video/mp4', size: 1748992, title: '洞穴壁画', host: 'gcp.apac-free.prd.media.max.com', frameId: 0, from: 'network', ts: Date.now() - 20 }
+  ];
+  vm.runInContext(`items = ${JSON.stringify(rows)}`, ctx);
+  vm.runInContext('renderSources()', ctx);
+  const card = nodes.get('src-list').children[0];
+  const ops = card.children[card.children.length - 1];
+  const sel = ops.children.find((c) => c.tagName === 'select');
+  const btn = ops.children.find((c) => c.tagName === 'button');
+  const labels = sel ? sel.children.map((o) => o.textContent) : [''];
+
+  ok(/自动合并音轨/.test(textOf(card)), '卡片说明会合并音轨，而不是「视频无声音」', textOf(card));
+  ok(/含音轨/.test(labels[0]), '视频轨选项标注含音轨', labels[0]);
+  ok(!/含音轨/.test(labels[labels.length - 1]), '音频轨自己不标注', labels[labels.length - 1]);
+
+  sent.length = 0;
+  await btn.dispatch('click');
+  const a = sent.filter((m) => m.type === 'start').pop();
+  ok(a && a.audioUrl === AUD, '下载视频轨时带上配对音轨地址', a ? String(a.audioUrl).slice(-12) : 'null');
+  ok(a && a.url.indexOf('/v/3_385bd6/v6.mp4') > 0, '视频地址仍是选中的那条', a && a.url.slice(-16));
+
+  // 用户明确选音轨本身时不该再带一条「配对音轨」
+  sel.value = String(sel.children.length - 1);
+  await sel.dispatch('change');
+  sent.length = 0;
+  await btn.dispatch('click');
+  const b = sent.filter((m) => m.type === 'start').pop();
+  ok(b && b.audioUrl === '', '选音频轨时不带配对地址', b ? JSON.stringify(b.audioUrl) : 'null');
+}
+
+console.log('\n[16] 分轨命名不止 vN/aN：带分隔符与码率后缀也认得出');
+{
+  // 不同站点的分轨文件命名并不统一：video_1080.mp4 / audio-128.mp4 也很常见
+  const U = 'https://cdn.example-feed.com/media/98765432/';
+  const AUD = U + 'audio-128.mp4';
+  const rows = [
+    { id: 'n1', url: U + 'video_1080.mp4', type: 'file', mime: 'video/mp4', size: 12582912, title: '访谈', host: 'cdn.example-feed.com', frameId: 0, from: 'network', ts: Date.now() },
+    { id: 'n2', url: AUD, type: 'file', mime: 'video/mp4', size: 1048576, title: '访谈', host: 'cdn.example-feed.com', frameId: 0, from: 'network', ts: Date.now() - 10 }
+  ];
+  vm.runInContext(`items = ${JSON.stringify(rows)}`, ctx);
+  vm.runInContext('renderSources()', ctx);
+  const card = nodes.get('src-list').children[0];
+  const ops = card.children[card.children.length - 1];
+  const sel = ops.children.find((c) => c.tagName === 'select');
+  const btn = ops.children.find((c) => c.tagName === 'button');
+  const labels = sel ? sel.children.map((o) => o.textContent) : [''];
+
+  ok(nodes.get('src-list').children.length === 1, '两个文件聚成一张卡', String(nodes.get('src-list').children.length));
+  ok(/含音轨/.test(labels[0]), 'video_1080.mp4 被认成视频轨并带上合并提示', labels[0]);
+  ok(/音频/.test(labels[labels.length - 1]), 'audio-128.mp4 被认成音轨', labels[labels.length - 1]);
+
+  sent.length = 0;
+  await btn.dispatch('click');
+  const m = sent.filter((x) => x.type === 'start').pop();
+  ok(m && m.audioUrl === AUD, '下载时带上这条音轨', m ? String(m.audioUrl) : 'null');
+}
+
+console.log('\n[17] 分轨命名：分辨率写法能认，普通文件名不会被误当音轨');
+{
+  const U = 'https://demo.example-stream.com/asset/55555555/';
+  const rows = [
+    { id: 's1', url: U + 'video_1280x720.mp4', type: 'file', mime: 'video/mp4', size: 20971520, title: '发布会', host: 'demo.example-stream.com', frameId: 0, from: 'network', ts: Date.now() },
+    { id: 's2', url: U + 'audio_128k.mp4', type: 'file', mime: 'video/mp4', size: 2097152, title: '发布会', host: 'demo.example-stream.com', frameId: 0, from: 'network', ts: Date.now() - 10 }
+  ];
+  vm.runInContext(`items = ${JSON.stringify(rows)}`, ctx);
+  vm.runInContext('renderSources()', ctx);
+  let card = nodes.get('src-list').children[0];
+  let ops = card.children[card.children.length - 1];
+  let sel = ops.children.find((c) => c.tagName === 'select');
+  let btn = ops.children.find((c) => c.tagName === 'button');
+  let labels = sel ? sel.children.map((o) => o.textContent) : [''];
+  ok(/音频/.test(labels[labels.length - 1]), 'audio_128k.mp4 认成音轨', labels[labels.length - 1]);
+  sent.length = 0;
+  await btn.dispatch('click');
+  let m = sent.filter((x) => x.type === 'start').pop();
+  ok(m && /audio_128k\.mp4$/.test(m.audioUrl), '带上这条音轨', m ? String(m.audioUrl) : 'null');
+
+  // 反例：variety.mp4 / ad-1.mp4 都以 v、a 开头，但它们只是普通文件名
+  const V = 'https://cdn.plain-files.com/clip/66666666/';
+  const plain = [
+    { id: 'p1', url: V + 'variety.mp4', type: 'file', mime: 'video/mp4', size: 3145728, title: '花絮', host: 'cdn.plain-files.com', frameId: 0, from: 'network', ts: Date.now() },
+    { id: 'p2', url: V + 'ad-1.mp4', type: 'file', mime: 'video/mp4', size: 2097152, title: '花絮', host: 'cdn.plain-files.com', frameId: 0, from: 'network', ts: Date.now() - 10 }
+  ];
+  vm.runInContext(`items = ${JSON.stringify(plain)}`, ctx);
+  vm.runInContext('renderSources()', ctx);
+  card = nodes.get('src-list').children[0];
+  ops = card.children[card.children.length - 1];
+  btn = ops.children.find((c) => c.tagName === 'button');
+  ok(!/音频/.test(textOf(card)), '普通文件不被标成音轨', textOf(card));
+  sent.length = 0;
+  await btn.dispatch('click');
+  m = sent.filter((x) => x.type === 'start').pop();
+  ok(m && !m.audioUrl, '也不硬塞一条配对音轨', m ? JSON.stringify(m.audioUrl) : 'null');
+}
+
 console.log('\n========== ' + (fail ? 'FAILED' : 'PASSED') + ' ' + pass + '/' + (pass + fail) + ' ==========');
 process.exit(fail ? 1 : 0);

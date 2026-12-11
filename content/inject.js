@@ -170,6 +170,12 @@
       // 换了路由就是新页面：去重集合清空，新页面的媒体才有机会再报一次
       reported.clear();
       emit('nav', { url: now });
+      // 单页应用换集之后才插入的结构化数据，等 DOM 落定再读一遍
+      setTimeout(function () {
+        try {
+          scanLdJson();
+        } catch (e) {}
+      }, 900);
     }
     try {
       ['pushState', 'replaceState'].forEach(function (name) {
@@ -624,6 +630,46 @@
     }
   });
 
+  /* ---------------- 结构化数据里的完整源 ---------------- */
+  // 分轨播放器（DASH）交给播放器的是一堆纯视频、纯音频文件，同一部片子会被拆成
+  // 七八条几百 KB 的碎片地址；页面上真正完整带声音的那一份，常常只写在 schema.org
+  // 的 VideoObject.contentUrl 里（CNN 的 1080p 完整 mp4 含 AAC，就只在这里出现）。
+  // 名单不长，扫一遍不费什么成本；地址交后台与其他源一起归并。
+  var scanLdJson = function () {
+    try {
+      var els = document.querySelectorAll('script[type="application/ld+json"]');
+      for (var i = 0; i < els.length; i++) {
+        var txt = els[i].textContent || '';
+        if (txt.indexOf('.mp4') < 0) continue;
+        var data;
+        try {
+          data = JSON.parse(txt);
+        } catch (e) {
+          continue;
+        }
+        var stack = [data];
+        var n = 0;
+        while (stack.length && n < 400) {
+          n++;
+          var o = stack.pop();
+          if (!o || typeof o !== 'object') continue;
+          if (Array.isArray(o)) {
+            for (var j = 0; j < o.length; j++) stack.push(o[j]);
+            continue;
+          }
+          var cu = o.contentUrl;
+          if (typeof cu === 'string' && /\.mp4(?:[?#]|$)/i.test(cu)) {
+            report(cu, { from: 'ldjson', mime: 'video/mp4' });
+          }
+          for (var k in o) {
+            var v = o[k];
+            if (v && typeof v === 'object') stack.push(v);
+          }
+        }
+      }
+    } catch (e) {}
+  };
+
   // 启动时把已有媒体元素里的 Blob（页面静态 blob）报一遍
   setTimeout(function () {
     try {
@@ -633,5 +679,37 @@
         if (/^(https?:)?\/\//i.test(src)) report(src, { from: 'dom' });
       }
     } catch (e) {}
+    scanLdJson();
   }, 1200);
+
+  // 播放器常常在首屏之后才把自己那段结构化数据插进来（CNN 的视频组件约 1.4s 才挂上），
+  // 只按固定时刻扫两次会漏掉更晚插入的页面。改成盯着 DOM 里新出现的节点，
+  // 同时保留几个常见时刻兜底；扫描本身很轻（一个 querySelectorAll + 关键字判断）。
+  (function watchStructured() {
+    var pending = false;
+    function kick() {
+      if (pending) return;
+      pending = true;
+      setTimeout(function () {
+        pending = false;
+        try {
+          scanLdJson();
+        } catch (e) {}
+      }, 400);
+    }
+    try {
+      var mo = new MutationObserver(kick);
+      // document_start 时 documentElement 可能还没建好，挂在 document 上一样能收子树变更
+      mo.observe(document.documentElement || document, { childList: true, subtree: true });
+      // 页面稳定之后再拆掉：路由变化有自己的通知，晚于这个时刻才插入的视频不常见
+      setTimeout(function () {
+        try {
+          mo.disconnect();
+        } catch (e) {}
+      }, 20000);
+    } catch (e) {}
+    [1200, 3000, 6000].forEach(function (ms) {
+      setTimeout(kick, ms);
+    });
+  })();
 })();

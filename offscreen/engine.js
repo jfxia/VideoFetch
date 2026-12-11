@@ -25,6 +25,18 @@ const DRAIN_MS = 1500;
 const KEEP_MS = 15 * 60 * 1000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * 配对音轨合并的体积上限。
+ * 合并要把视频与音轨整段读进内存、再按分片重排输出，峰值大约是成片的两三倍；
+ * 超过这个体积就放弃合并、保留画面轨——把任务撑崩比无声更糟。
+ */
+export const MUX_MAX_BYTES = 512 * 1024 * 1024;
+/** 视频与音轨合计超过上限时不做合并（任一路大小未知按 0 算） */
+export function muxTooBig(videoBytes, audioBytes) {
+  const n = (videoBytes || 0) + (audioBytes || 0);
+  return n > MUX_MAX_BYTES;
+}
+
 /* 防盗链用的 Referer：按主机登记，同主机优先，取不到退回最近一次 */
 const REF = { byHost: new Map(), last: '' };
 
@@ -856,6 +868,96 @@ async function runFile(ctl) {
   }
 
   ctl.task.fileExt = guessExt(url, ctl.task.mime);
+
+  // 分轨站点：视频轨与音轨是两条独立的流，只下视频那条成片必然没有声音。
+  // 选档时把配对音轨一并带过来（task.audioUrl），下完直接合成一个文件。
+  if (task.audioUrl) await mergePairedAudio(ctl);
+}
+
+/**
+ * 把配对的音轨并进已下载的视频文件。
+ *
+ * 只处理 fMP4（init 的 moov + 若干 moof/mdat）：两路结构一致时才能安全地
+ * 合成一个 moov 并把分片按时间交错，这也是 HLS 分轨合并走的同一条路。
+ * 结构不是这样就原样保留视频轨——大不了没有声音，也好过拼出个坏文件。
+ */
+async function mergePairedAudio(ctl) {
+  const task = ctl.task;
+  if (ctl.audioMerged || ctl.audioMerging) return;
+  ctl.audioMerging = true;
+  // 先认定「这一轮不再尝试」：结构不匹配、音轨接不上之类的问题重试也不会有不同结果
+  ctl.audioMerged = true;
+
+  try {
+    // 整段读回再重排，体积太大就别赌内存
+    if (muxTooBig(ctl.store && ctl.store.size, 0)) {
+      ctl.log(
+        '视频超过 ' + Math.round(MUX_MAX_BYTES / 1048576) + 'MB，跳过自动合并音轨以免内存不足；' +
+          '保留画面轨，需要声音时请在列表里另选带音轨的源',
+        'warn'
+      );
+      return;
+    }
+    reportProgress(ctl, { status: 'running', speed: 0 }, true);
+    const vBlob = await ctl.store.toBlob('video/mp4');
+    const vBytes = new Uint8Array(await vBlob.arrayBuffer());
+    const v = splitFmp4(vBytes);
+    if (!v.init || !v.fragments.length) {
+      ctl.log('视频轨不是 fMP4 分片结构，无法自动合并音轨', 'warn');
+      return;
+    }
+    // 视频本身已经带声音（站点只是多给了一条音轨）就不动它，否则成片会有两条
+    try {
+      if (listTracks(v.init).some((t) => t.handler === 'soun')) return;
+    } catch {}
+
+    const res = await httpGet(task.audioUrl, { signal: sig(ctl) });
+    // 音轨自带体积时再核一次：视频 + 音轨才是真正的内存占用
+    const aLen = parseInt((res.headers && res.headers.get('content-length')) || '0', 10) || 0;
+    if (muxTooBig(ctl.store && ctl.store.size, aLen)) {
+      try {
+        if (res.body) await res.body.cancel();
+      } catch (e) {}
+      ctl.log('视频与音轨合计超过 ' + Math.round(MUX_MAX_BYTES / 1048576) + 'MB，跳过自动合并音轨', 'warn');
+      return;
+    }
+    const aBytes = new Uint8Array(await res.arrayBuffer());
+    const a = splitFmp4(aBytes);
+    if (!a.init || !a.fragments.length) {
+      ctl.log('音轨不是 fMP4 分片结构，无法自动合并', 'warn');
+      return;
+    }
+
+    const asm = new Assembler(ctl.log, null, 0);
+    await asm.push(v.init, { isInit: true });
+    for (const f of v.fragments) await asm.push(f);
+    if (!asm.setAudioTrack({ init: a.init, fragments: a.fragments })) {
+      ctl.log('音轨无法接入装配器，保留无声音的视频', 'warn');
+      return;
+    }
+    const parts = asm.drain(true);
+    let n = 0;
+    for (const p of parts) n += p.byteLength;
+    if (!n || !asm.stats.audioMerged) {
+      ctl.log('音轨合并后没有产出，保留无声音的视频', 'warn');
+      return;
+    }
+
+    ctl.mergedBlob = new Blob(parts, { type: 'video/mp4' });
+    task.fileExt = 'mp4';
+    task.hasAudio = true;
+    task.audioMerged = true;
+    ctl.log('已合并配对音轨（' + Math.round(aBytes.byteLength / 1024) + 'KB 音频）');
+  } catch (e) {
+    if (isAbort(e)) {
+      // 暂停掐断：这一轮不算做过，继续时重来一遍
+      ctl.audioMerged = false;
+      throw new PauseSignal();
+    }
+    ctl.log('音轨合并失败，保留无声音的视频：' + (e && e.message ? e.message : e), 'warn');
+  } finally {
+    ctl.audioMerging = false;
+  }
 }
 
 /** 文件名里带 audio 的（CMAF_AUDIO_128.mp4）其实是纯音轨 */
@@ -1181,6 +1283,10 @@ async function collectOutput(ctl, snapshot) {
     ext = audioOnly ? 'm4a' : ctl.asm.ext;
     const mime = ext === 'aac' ? 'audio/aac' : ext === 'm4a' ? 'audio/mp4' : 'video/mp4';
     blob = await read(ctl.store, mime);
+  } else if (ctl.mergedBlob) {
+    // 直链 + 配对音轨已经在下载结束时合成好了，直接交这份
+    ext = 'mp4';
+    blob = ctl.mergedBlob;
   } else {
     ext = task.fileExt || guessExt(task.url, task.mime);
     blob = await read(ctl.store, 'application/octet-stream');
@@ -1306,6 +1412,9 @@ function newCtl(task) {
     idleWake: null,     // 交付循环正在等分片时的「叫醒」函数
     runs: 0,            // 跑过几轮，>0 表示这一轮是「继续」
     concurrency: Math.min(16, Math.max(1, task.concurrency || DEFAULT_CONCURRENCY)),
+    audioMerged: false, // 配对音轨是否已经处理过（成功或确定合不了）
+    audioMerging: false,
+    mergedBlob: null,   // 合并后的成片，finalize 时优先用它
     log: (m, lv) => console[lv === 'warn' ? 'warn' : 'log']('[VF] ' + m)
   };
 }
@@ -1800,7 +1909,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || msg.target !== 'offscreen') return;
 
   if (msg.type === 'start') {
-    if (msg.task && msg.task.referer) setReferer(msg.task.url, msg.task.referer);
+    if (msg.task && msg.task.referer) {
+      setReferer(msg.task.url, msg.task.referer);
+      // 配对音轨常在同主机另一个目录，防盗链一样要看 Referer
+      if (msg.task.audioUrl) setReferer(msg.task.audioUrl, msg.task.referer);
+    }
     startTask(msg.task);
     sendResponse({ ok: true });
     return;

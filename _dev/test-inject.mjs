@@ -21,6 +21,8 @@ function ok(cond, label, extra) {
 }
 
 const events = [];
+// 页面侧 MutationObserver 的回调收集器（沙箱里新建的观察器把回调 push 进来）
+const moHooks = [];
 const perfEntries = [];
 const msgListeners = [];   // window 'message' 监听器：测试用它向 hook 下发命令
 const winListeners = new Map(); // 其他 window 事件（pagehide 一类）
@@ -55,6 +57,15 @@ function makeCtx(fetchImpl, storageMock) {
     fetch: fetchImpl,
     URL: class extends URL {
       static createObjectURL = () => 'blob:https://x.com/1';
+    },
+    // 结构化数据晚插入时靠它补扫；测试里手动触发一次，等价于页面插入了 ld+json 节点
+    MutationObserver: function MutationObserver(cb) {
+      this.observe = () => {
+        moHooks.push(cb);
+      };
+      // 沙箱里的 setTimeout 不保留延时，20000ms 的「到期拆监听」会立刻执行，
+      // 所以这里断开不能清掉收集器，否则用例拿不到回调
+      this.disconnect = () => {};
     },
     MediaSource: function MediaSource() {},
     HTMLMediaElement: { prototype: {} },
@@ -508,6 +519,84 @@ console.log('\n[13] DASH 初始化段不上报');
     !events.some((e) => e.kind === 'media' && /(?:seg-9|manifest)\b/.test(e.data.url)),
     '分片与清单后缀一律不上报（即便 mime 看起来像视频）'
   );
+}
+
+console.log('\n[14] 结构化数据里的完整源');
+{
+  events.length = 0;
+  perfEntries.length = 0;
+  // CNN：播放器走 DASH，音频与视频是两条流；真正完整带声音的那份只写在
+  // schema.org 的 VideoObject.contentUrl 里。不捡它，用户就只能拿到无声分轨。
+  const ld = [
+    {
+      '@context': 'https://schema.org',
+      '@type': 'VideoObject',
+      name: 'Ancient secrets',
+      contentUrl:
+        'https://clips-media-aka.warnermediacdn.com/cnn/clips/2026-11/2437244-abc/mp4/ancient-secrets-2437244-1920x1080_8000k.mp4',
+      thumbnailUrl: ['https://media.cnn.com/api/v1/images/stellar/thumb.jpg'],
+      duration: 'PT00H01M51S'
+    }
+  ];
+  const ctx = makeCtx(async () => playResponse('video/mp4'));
+  ctx.document.querySelectorAll = (sel) =>
+    /ld\+json/.test(sel) ? [{ textContent: JSON.stringify(ld) }] : [];
+  vm.runInContext(readFileSync(new URL('../content/inject.js', import.meta.url), 'utf8'), ctx);
+
+  await sleep(80);
+  const hit = events.filter((e) => e.kind === 'media' && /8000k\.mp4$/.test(e.data.url));
+  ok(hit.length === 1, 'ld+json 的 contentUrl 被上报', String(hit.length));
+  ok(hit.length === 1 && hit[0].data.from === 'ldjson', '来源标为 ldjson');
+  ok(!events.some((e) => e.kind === 'media' && /thumb\.jpg/.test(e.data.url)), '缩略图不会被当成媒体');
+
+  // 只有图片/页面的 ld+json 不该报出任何东西
+  events.length = 0;
+  const ctx2 = makeCtx(async () => playResponse('video/mp4'));
+  ctx2.document.querySelectorAll = (sel) =>
+    /ld\+json/.test(sel)
+      ? [{ textContent: JSON.stringify({ '@type': 'NewsArticle', image: 'https://cdn.example.com/a.jpg' }) }]
+      : [];
+  vm.runInContext(readFileSync(new URL('../content/inject.js', import.meta.url), 'utf8'), ctx2);
+  await sleep(80);
+  ok(!events.some((e) => e.kind === 'media'), '与媒体无关的 ld+json 不产出条目');
+}
+
+console.log('\n[15] 结构化数据晚于固定时刻插入：靠 DOM 变更补扫');
+{
+  // 有的页面首屏没有 ld+json，播放器挂载之后才把它插进来（CNN 约 1.4s）。
+  // 只在固定时刻扫两次会漏，所以要盯着 DOM 变更补扫一次。
+  events.length = 0;
+  perfEntries.length = 0;
+  const ld = [
+    {
+      '@type': 'VideoObject',
+      contentUrl: 'https://cdn.example.com/clips/late-1234-1920x1080_8000k.mp4'
+    }
+  ];
+  let visible = null;
+  const ctx = makeCtx(async () => playResponse('video/mp4'));
+  ctx.document.querySelectorAll = (sel) => (/ld\+json/.test(sel) ? (visible ? [{ textContent: JSON.stringify(ld) }] : []) : []);
+  moHooks.length = 0;
+  vm.runInContext(readFileSync(new URL('../content/inject.js', import.meta.url), 'utf8'), ctx);
+
+  await sleep(70);
+  ok(!events.some((e) => e.kind === 'media' && /late-1234/.test(e.data.url)), '插入之前扫不到是正常的');
+  ok(moHooks.length > 0, '装上了 DOM 变更监听', String(moHooks.length));
+
+  // 页面此刻才把结构化数据插进去
+  visible = true;
+  if (moHooks.length) moHooks[moHooks.length - 1]();
+  await sleep(120);
+  const hit = events.filter((e) => e.kind === 'media' && /late-1234/.test(e.data.url));
+  ok(hit.length === 1, '晚插入的 contentUrl 被补扫到', String(hit.length));
+
+  // 再触发几次不该重复上报（去重靠地址集合）
+  if (moHooks.length) {
+    moHooks[moHooks.length - 1]();
+    moHooks[moHooks.length - 1]();
+  }
+  await sleep(120);
+  ok(events.filter((e) => e.kind === 'media' && /late-1234/.test(e.data.url)).length === 1, '重复变更不产生重复条目');
 }
 
 console.log('\n========== ' + (fail ? 'FAILED' : 'PASSED') + ' ' + pass + '/' + (pass + fail) + ' ==========');

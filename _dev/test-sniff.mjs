@@ -800,5 +800,63 @@ console.log('\n[18] 页面上报通道同样拦 DASH 初始化段');
   ok(r3.items.length === 1, '存储里遗留的 .dash 在读取时被清掉，只留能下的一条', String(r3.items.length));
 }
 
+console.log('\n[19] 206 分段响应：按 Content-Range 取整片大小，同路径的多段仍是一条');
+{
+  // CNN 的 DASH 播放器不分片下载清单，而是对同一个 mp4 反复发 Range 请求
+  // （CMCD 参数每次都变）。把这些段当成不同文件，一个视频能记出几十条，
+  // 体积还停在几百 KB —— 用户看到的就是「50 个几百 KB 的小视频」。
+  const T = 54;
+  const base = 'https://cf.apac-free.prd.media.cnn.com/global/4c2c76c3-3406-58b6-a802-e80db3f85d34/';
+  const seg = (path, start, end, total, bl) =>
+    fireHeaders({
+      url: base + path + '?CMCD=bl%3D' + bl + '%2Cbr%3D459',
+      tabId: T,
+      type: 'xmlhttprequest',
+      frameId: 0,
+      initiator: 'https://edition.cnn.com',
+      documentUrl: 'https://edition.cnn.com/2026/11/26/science/video/ancient-secrets',
+      statusCode: 206,
+      responseHeaders: [
+        { name: 'content-type', value: 'video/mp4' },
+        { name: 'content-length', value: String(end - start + 1) },
+        { name: 'content-range', value: 'bytes ' + start + '-' + end + '/' + total }
+      ]
+    });
+
+  seg('v/3_385bd6/v6.mp4', 0, 2434, 3754691, 0);
+  await sleep(60);
+  seg('v/3_385bd6/v6.mp4', 2435, 20485, 3754691, 2000);
+  await sleep(40);
+  seg('v/3_385bd6/v6.mp4', 20486, 92215, 3754691, 4000);
+  await sleep(80);
+  const r = await fireMsg({ target: 'sw', type: 'list', tabId: T });
+  ok(r.items.length === 1, '同一 mp4 的三段 Range 只留一条', String(r.items.length));
+  ok(r.items[0].size === 3754691, '体积取 Content-Range 的总长', String(r.items[0].size));
+
+  // 2 KB 的区间只是「这一段」小，不代表文件小，不能按 tooSmall 丢掉
+  seg('a/3_6c0cff/a1.mp4', 0, 1999, 894620, 0);
+  await sleep(80);
+  const r2 = await fireMsg({ target: 'sw', type: 'list', tabId: T });
+  ok(r2.items.length === 2, '2KB 的分段响应照样入列', String(r2.items.length));
+
+  // 对照：整包 2 KB 的 200 响应仍然是噪音（那才是真的小文件）
+  fireHeaders({
+    url: 'https://cdn.example.com/tiny/clip.mp4',
+    tabId: T,
+    type: 'media',
+    frameId: 0,
+    initiator: 'https://edition.cnn.com',
+    documentUrl: 'https://edition.cnn.com/2026/11/26/science/video/ancient-secrets',
+    statusCode: 200,
+    responseHeaders: [
+      { name: 'content-type', value: 'video/mp4' },
+      { name: 'content-length', value: '2048' }
+    ]
+  });
+  await sleep(80);
+  const r3 = await fireMsg({ target: 'sw', type: 'list', tabId: T });
+  ok(r3.items.length === 2, '200 的 2KB 文件仍按噪音丢弃', String(r3.items.length));
+}
+
 console.log('\n========== ' + (fail ? 'FAILED' : 'PASSED') + ' ' + pass + '/' + (pass + fail) + ' ==========');
 process.exit(fail ? 1 : 0);

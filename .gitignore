@@ -10,6 +10,8 @@ _dev/*.mp4
 _dev/*.m4a
 _dev/*.png
 _dev/media/raw/
+# 测试时用 ffmpeg 现造的分轨素材
+_dev/media/sep/
 _shots/raw/
 _shots/out/
 

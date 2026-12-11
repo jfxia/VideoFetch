@@ -451,19 +451,31 @@ chrome.webRequest.onHeadersReceived.addListener(
 
     let ct = '';
     let len = 0;
+    let total = 0;
     for (const h of responseHeaders || []) {
       const name = h.name.toLowerCase();
       if (name === 'content-type') ct = h.value || '';
       else if (name === 'content-length') len = parseInt(h.value || '0', 10) || 0;
+      // 206 的 content-length 只是这一段区间的长度，文件多大要看 Content-Range 的尾部。
+      // 拿区间长度当大小，同一份文件会被判成"大小对不上"的另一个文件，于是一个视频
+      // 按 Range 播下来能记出几十条（CNN 一页 7 个文件变成 50 条）；顺带还会把
+      // 十几 KB 的区间当成"太小"丢掉，又或者把几百 KB 显示成整个视频的体积。
+      else if (name === 'content-range') {
+        const m = /\/\s*(\d+)\s*$/.exec(h.value || '');
+        if (m) total = parseInt(m[1], 10) || 0;
+      }
     }
+    const partial = details.statusCode === 206;
+    const size = total || (partial ? 0 : len);
 
     const rawTabId = details.tabId;
     const known = rawTabId != null && rawTabId >= 0;
     netStats.seen++;
     if (!known) netStats.orphan++;
 
-    const kind = classify(url, ct, len);
-    const tooSmall = kind === 'file' && len > 0 && len < 24 * 1024;
+    const kind = classify(url, ct, size);
+    // 分段响应的体积不代表整个文件，不能按它判"太小"
+    const tooSmall = kind === 'file' && !partial && size > 0 && size < 24 * 1024;
 
     if (!kind || tooSmall) {
       // 明确像媒体却没被采纳，留证供诊断
@@ -490,7 +502,7 @@ chrome.webRequest.onHeadersReceived.addListener(
           url,
           type: kind,
           mime: ct.split(';')[0],
-          size: len,
+          size: size,
           title: title,
           pageUrl: documentUrl || initiator || '',
           frameId,
@@ -1007,6 +1019,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               mime: msg.mime || '',
               variant: msg.variant != null ? msg.variant : null,
               variantUri: msg.variantUri || '',
+              // 分轨站点：视频轨没有声音，配对音轨的地址一并带上，引擎下完自己合
+              audioUrl: msg.audioUrl || '',
               concurrency: msg.concurrency || 8,
               status: 'queued',
               progress: 0,

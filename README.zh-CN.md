@@ -144,12 +144,12 @@ python _dev/build.py
 node _dev/serve.mjs 8898        # 夹具在 http://127.0.0.1:8898/player.html
 
 node _dev/test-e2e.mjs          #  38  解析 / 转封装 / 解密
-node _dev/test-engine.mjs       #  64  引擎全流程（mock chrome API）
+node _dev/test-engine.mjs       #  81  引擎全流程（mock chrome API）、分轨合并、体积闸门
 node _dev/test-merge.mjs        #  41  fMP4 音轨合并
-node _dev/test-popup.mjs        # 132  源列表、档位选择、任务卡按钮、失败重试、列表高度
+node _dev/test-popup.mjs        # 159  源列表、档位选择、任务卡按钮、失败重试、列表高度、分轨
 node _dev/test-settings.mjs     #  84  子目录规整、设置读写、词表对齐、写自定义文件夹
-node _dev/test-sniff.mjs        #  88  后台嗅探、归属、角标、重试、按页归属、清单与分片过滤、并发上报
-node _dev/test-inject.mjs       #  45  页面 hook（vm 沙箱）、JSON 响应扫描、分片过滤
+node _dev/test-sniff.mjs        #  92  后台嗅探、归属、角标、重试、按页归属、清单与分片过滤、分段响应、并发上报
+node _dev/test-inject.mjs       #  53  页面 hook（vm 沙箱）、JSON 响应扫描、分片过滤、结构化数据、晚插入
 node _dev/test-referer.mjs      #  23  防盗链决策（假 fetch）
 node _dev/test-pause.mjs        # 116  暂停 / 继续 / 快照保存 / 失败后断点续传
 node _dev/test-store.mjs        #  25  临时存储与清理（内存版 OPFS）
@@ -160,7 +160,7 @@ node _dev/test-store.mjs        #  25  临时存储与清理（内存版 OPFS）
 ## 已知限制
 
 - **不支持 DRM**：Widevine、FairPlay 与 `SAMPLE-AES` 加密流会返回错误
-- **不支持 DASH 清单**：`.mpd` / `application/dash+xml` 的条目不会列出，下载它只能得到一份 XML。站点同时提供 HLS 时按 HLS 列出；只提供 DASH 的页面依靠 blob 录制
+- **不支持 DASH 清单**：`.mpd` / `application/dash+xml` 的条目不会列出，下载它只能得到一份 XML。站点同时提供 HLS 时按 HLS 列出；只能走 DASH 的页面会把播放器实际用的分轨文件列出来；这类页面的视频轨与音轨是两条流，选视频档位时会把配对音轨一并下载并合成一个带声音的 mp4（两路都是 fMP4 才行，结构对不上就保留画面轨并在日志里说明）。页面若在结构化数据里给出完整源，会单独列为一条，优先选它。两者都拿不到时依靠 blob 录制
 - **HEVC 与 AC3 的 TS 流**：这类流降级保存为 `.ts`，因为 mux.js 只支持 H.264 与 AAC / MP3
 - **blob 录制只捕获已播放的部分**，不提供暂停。数据写入浏览器为站点分配的私有磁盘区，大小不再有实际上限（受浏览器磁盘配额约束），老环境不支持该磁盘区时退回内存模式并保留约 400 MB 上限
 - **直播必须手动停止**：未点击「停止并保存」会持续录制。暂停直播意味着未录到的部分无法补回

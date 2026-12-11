@@ -140,12 +140,12 @@ No test framework is used. Each suite is a Node script with its own assertions. 
 node _dev/serve.mjs 8898        # fixtures at http://127.0.0.1:8898/player.html
 
 node _dev/test-e2e.mjs          #  38  parsing / remuxing / decryption
-node _dev/test-engine.mjs       #  64  full engine runs against a mocked chrome API
+node _dev/test-engine.mjs       #  81  full engine runs against a mocked chrome API, split-track muxing, size guard
 node _dev/test-merge.mjs        #  41  fMP4 audio merging
-node _dev/test-popup.mjs        # 132  source list, quality picker, task buttons, retry, list height
+node _dev/test-popup.mjs        # 159  source list, quality picker, task buttons, retry, list height, split tracks
 node _dev/test-settings.mjs     #  84  subfolder normalisation, settings, i18n, custom folder writing
-node _dev/test-sniff.mjs        #  88  background sniffing, attribution, the badge, retry, per-page scope, DASH and segment filtering, concurrent reports
-node _dev/test-inject.mjs       #  45  page hooks in a VM sandbox, JSON response scanning, segment filtering
+node _dev/test-sniff.mjs        #  92  background sniffing, attribution, the badge, retry, per-page scope, DASH and segment filtering, ranged responses, concurrent reports
+node _dev/test-inject.mjs       #  53  page hooks in a VM sandbox, JSON response scanning, segment filtering, structured data, late insertion
 node _dev/test-referer.mjs      #  23  referer decisions against a fake fetch
 node _dev/test-pause.mjs        # 116  pause / resume / snapshot saving / retry from a kept breakpoint
 node _dev/test-store.mjs        #  25  staging and cleanup against an in-memory OPFS
@@ -156,7 +156,7 @@ node _dev/test-store.mjs        #  25  staging and cleanup against an in-memory 
 ## Known limits
 
 - **No DRM support**: Widevine, FairPlay and `SAMPLE-AES` streams return an error
-- **No DASH manifests**: `.mpd` / `application/dash+xml` entries are not listed, because downloading one only yields the XML. Sites that offer HLS as well are listed by their HLS playlist; pages that ship DASH only fall back to blob recording
+- **No DASH manifests**: `.mpd` / `application/dash+xml` entries are not listed, because downloading one only yields the XML. Sites that offer HLS as well are listed by their HLS playlist. On DASH-only pages the split tracks the player actually fetches are listed instead. The video and audio renditions are separate streams there, so picking a video rendition also fetches the paired audio and muxes both into one mp4 with sound (both must be fMP4; otherwise the video track is kept as-is and the log says why). When the page also publishes a complete file in its structured data, that file is listed separately and is the one to pick. Blob recording remains the fallback
 - **HEVC and AC3 in TS**: these are saved as `.ts`, because mux.js handles only H.264 with AAC / MP3
 - **Blob recording captures what has played** and cannot be paused. The data goes to the browser's private disk area for the site, so size is no longer capped in practice (browser disk quota applies). Environments without that area fall back to memory with an about 400 MB cap
 - **A live stream needs a manual stop**: recording runs until **Stop & save** is pressed. Pausing a live task loses whatever was not captured
