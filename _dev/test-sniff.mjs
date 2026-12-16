@@ -22,6 +22,7 @@ function ok(cond, label, extra) {
 
 /* ---------- mock ---------- */
 const sessionStore = new Map();
+const popupMsgs = [];   // 后台广播给弹窗的消息（task-update 一类）
 const messageListeners = [];
 const headerListeners = [];
 const tabRemovedListeners = [];
@@ -90,6 +91,7 @@ globalThis.chrome = {
 // resume 的结果也由用例控制：引擎还留着断点就返回 ok，否则表示会话已经没了
 globalThis.__canResume = false;
 chrome.runtime.sendMessage = async (m) => {
+  if (m && m.target === 'popup') popupMsgs.push(m);
   if (m && m.type === 'probe-size') return { ok: true, size: globalThis.__probeSize };
   if (m && m.type === 'resume') {
     return globalThis.__canResume
@@ -856,6 +858,90 @@ console.log('\n[19] 206 分段响应：按 Content-Range 取整片大小，同�
   await sleep(80);
   const r3 = await fireMsg({ target: 'sw', type: 'list', tabId: T });
   ok(r3.items.length === 2, '200 的 2KB 文件仍按噪音丢弃', String(r3.items.length));
+}
+
+console.log('\n[20] 清空之后，迟到的任务通知不能把已删任务建回来');
+{
+  // 引擎失败后留断点、15 分钟保留期满会补发一条「断点已清」的旧快照；
+  // 用户若已点过清空，这条通知到达时任务已不在表里，不能因此复活。
+  const mk = async (title, url) => {
+    const r = await fireMsg({ target: 'sw', type: 'start', kind: 'file', url, pageUrl: 'https://example.com/watch', tabId: 43, title, concurrency: 4 });
+    return r && r.task;
+  };
+  const tA = await mk('清空测试A', 'https://cdn.example.com/k/a.mp4');
+  const tB = await mk('清空测试B', 'https://cdn.example.com/k/b.mp4');
+  ok(tA && tB && tA.id !== tB.id, '两条任务建立成功', tA && tB ? tA.id + '/' + tB.id : 'null');
+
+  // 跑到终态：A 完成，B 失败并留着断点
+  await fireMsg({ target: 'sw', type: 'task-update', task: { id: tA.id, status: 'done', progress: 100, fileSize: 1234 } });
+  await fireMsg({ target: 'sw', type: 'task-update', task: { id: tB.id, status: 'error', error: '网络中断', keepBytes: 999 } });
+
+  await fireMsg({ target: 'sw', type: 'clear-tasks' });
+  let L = await fireMsg({ target: 'sw', type: 'list', tabId: 43 });
+  const ids = () => (L.tasks || []).map((t) => t.id);
+  ok(!ids().includes(tA.id) && !ids().includes(tB.id), '清空删掉了完成与失败的任务', String(ids().length));
+
+  // 迟到的通知：保留期到点的失败任务补发旧快照（keepBytes: 0），以及一条重复的完成通知
+  popupMsgs.length = 0;
+  await fireMsg({ target: 'sw', type: 'task-update', task: { ...tB, status: 'error', error: '网络中断', keepBytes: 0 } });
+  await fireMsg({ target: 'sw', type: 'task-update', task: { ...tA, status: 'done', progress: 100, fileSize: 1234, keepBytes: 0 } });
+  L = await fireMsg({ target: 'sw', type: 'list', tabId: 43 });
+  ok(!ids().includes(tB.id), '已清空的失败任务不会被迟到通知建回来', String(ids().length));
+  ok(!ids().includes(tA.id), '已清空的完成任务同样不复活', String(ids().length));
+  ok(!popupMsgs.some((m) => m.type === 'task-update' && m.task && (m.task.id === tA.id || m.task.id === tB.id)),
+    '也不向弹窗广播这两条过期通知', String(popupMsgs.length));
+  const saved = sessionStore.get('vf:tasks') || [];
+  ok(!saved.some((t) => t.id === tA.id || t.id === tB.id), '存储里同样没有写回', String(saved.length));
+
+  // 还在列表里的任务照常接受更新（不是一刀切地拒绝所有上报）
+  const tC = await mk('清空测试C', 'https://cdn.example.com/k/c.mp4');
+  await fireMsg({ target: 'sw', type: 'task-update', task: { id: tC.id, status: 'running', progress: 42 } });
+  L = await fireMsg({ target: 'sw', type: 'list', tabId: 43 });
+  const c = (L.tasks || []).find((t) => t.id === tC.id) || {};
+  ok(c.status === 'running' && c.progress === 42, '未清空的任务照常接收进度', c.status + ' ' + c.progress);
+}
+
+console.log('\n[21] 地址失效时向后台查询页面新签发的地址');
+{
+  const T = 57;
+  const pageUrl = 'https://example.com/watch';
+  const oldUrl = 'https://cdn.example.com/sig/video.mp4?Expires=100&sig=old';
+  const newUrl = 'https://cdn.example.com/sig/video.mp4?Expires=200&sig=new';
+  const sendHead = async (url) => {
+    fireHeaders({
+      url,
+      tabId: T,
+      type: 'media',
+      frameId: 0,
+      initiator: 'https://example.com',
+      documentUrl: pageUrl,
+      statusCode: 200,
+      responseHeaders: [
+        { name: 'content-type', value: 'video/mp4' },
+        { name: 'content-length', value: '5000000' }
+      ]
+    });
+    await sleep(80);
+  };
+
+  await sendHead(oldUrl);
+  const r = await fireMsg({ target: 'sw', type: 'start', kind: 'file', url: oldUrl, pageUrl, tabId: T, title: '刷新地址' });
+  const t = r && r.task;
+  ok(t && t.url === oldUrl, '任务建立，旧地址入表');
+
+  // 页面上同一资源用新签名再次发出请求 → 列表条目换成新地址（原有去重行为）
+  await sendHead(newUrl);
+  const q = await fireMsg({ target: 'sw', type: 'refresh-url', taskId: t.id, tabId: T, url: oldUrl });
+  ok(q && q.ok && q.url === newUrl, '后台按资源身份返回同一路径的新签名地址', JSON.stringify(q));
+
+  // 任务记录里的地址也同步更新，后台重启后重试不会退回旧地址
+  const L = await fireMsg({ target: 'sw', type: 'list', tabId: T });
+  const tt = (L.tasks || []).find((x) => x.id === t.id) || {};
+  ok(tt.url === newUrl, '任务记录里的地址同步更新', tt.url);
+
+  // 没有更新过的资源不能瞎给别的地址
+  const q2 = await fireMsg({ target: 'sw', type: 'refresh-url', taskId: t.id, tabId: T, url: 'https://cdn.example.com/sig/other.mp4?Expires=1' });
+  ok(q2 && q2.ok === false, '没有新地址时返回失败', JSON.stringify(q2));
 }
 
 console.log('\n========== ' + (fail ? 'FAILED' : 'PASSED') + ' ' + pass + '/' + (pass + fail) + ' ==========');

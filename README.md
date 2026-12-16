@@ -144,14 +144,15 @@ node _dev/test-engine.mjs       #  81  full engine runs against a mocked chrome 
 node _dev/test-merge.mjs        #  41  fMP4 audio merging
 node _dev/test-popup.mjs        # 159  source list, quality picker, task buttons, retry, list height, split tracks
 node _dev/test-settings.mjs     #  84  subfolder normalisation, settings, i18n, custom folder writing
-node _dev/test-sniff.mjs        #  92  background sniffing, attribution, the badge, retry, per-page scope, DASH and segment filtering, ranged responses, concurrent reports
+node _dev/test-sniff.mjs        # 103  background sniffing, attribution, the badge, retry, per-page scope, DASH and segment filtering, ranged responses, concurrent reports, task clearing, URL refresh
 node _dev/test-inject.mjs       #  53  page hooks in a VM sandbox, JSON response scanning, segment filtering, structured data, late insertion
 node _dev/test-referer.mjs      #  23  referer decisions against a fake fetch
-node _dev/test-pause.mjs        # 116  pause / resume / snapshot saving / retry from a kept breakpoint
+node _dev/test-pause.mjs        # 120  pause / resume / snapshot saving / retry from a kept breakpoint, expiry notice
+node _dev/test-expire.mjs       #  27  expired URLs (404) mid-download: playlist refresh, fresh signed URL, live dedupe
 node _dev/test-store.mjs        #  25  staging and cleanup against an in-memory OPFS
 ```
 
-656 assertions in total. The number on the right of each suite is its assertion count. The fixtures are real media generated with ffmpeg, plus one CMAF set taken from a live HLS feed to cover the split-audio path.
+754 assertions in total. The number on the right of each suite is its assertion count. The fixtures are real media generated with ffmpeg, plus one CMAF set taken from a live HLS feed to cover the split-audio path.
 
 ## Known limits
 
@@ -166,7 +167,7 @@ node _dev/test-store.mjs        #  25  staging and cleanup against an in-memory 
 - **The custom folder is picked once in settings**: the picker needs a user gesture and the popup closes on blur. When the permission lapses, downloads fall back to the browser download folder and the task states the actual location
 - **Saving produces a snapshot**: every save copies the progress so far and occupies temporary space in OPFS. The task itself does not end. The copy is deleted three minutes after it is written. Staging segments go when the task finishes or is canceled; a paused task, and a failed one within fifteen minutes, keeps them so it can resume
 - **Ranged resume depends on the server**: a server that ignores `Range` means the download restarts from zero. An MP4 with `moov` at the end cannot play after truncation; the container format decides that
-- **One-time signed segments expire**: some sites sign segment URLs, and resuming after a long pause fails
+- **One-time signed URLs expire**: signed segment or direct URLs are refreshed automatically on 404/410 by reloading the playlist or asking the page for a freshly signed URL. If the playlist itself has expired and the page has no newer URL, the task fails with its breakpoint kept; refresh the page, then press **Retry**
 
 ## Licence
 

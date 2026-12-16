@@ -601,6 +601,35 @@ console.log('\n[P9] 保存失败后重试：已经下完的分片一个都不重
   ok(!err, '完整解码无报错' + (err ? '：' + err.slice(0, 160) : ''));
 }
 
+/* ---------- P10. 断点保留期满：引擎补发「断点已清」通知 ---------- */
+console.log('\n[P10] 断点保留期满：引擎补发一条 keepBytes:0 的通知（清空后迟到的那条就是它）');
+{
+  const realST = globalThis.setTimeout;
+  const KEEP_MS = 15 * 60 * 1000;
+  // 真实保留期 15 分钟，这里只把这时长的定时器加速成 150ms，别的延时不动
+  globalThis.setTimeout = (fn, ms, ...a) => realST(fn, ms === KEEP_MS ? 150 : ms, ...a);
+  try {
+    hits.clear();
+    fault = { match: /seg002\.ts/, times: 1 };
+    start({ id: 'p10', kind: 'hls', url: BASE + 'slow/index.m3u8', title: '保留到期', pageUrl: BASE, concurrency: 1 });
+    const u = await waitFor('p10', settled, 60000);
+    ok(u.status === 'error', '先失败，断点保留', u.error || '');
+    ok(u.keepBytes > 0, '失败快照带着保留的字节数', String(u.keepBytes));
+
+    let due = null;
+    for (let i = 0; i < 60 && !due; i++) {
+      await sleep(50);
+      due = updates.filter((x) => x.id === 'p10' && x.status === 'error' && x.keepBytes === 0).pop() || null;
+    }
+    ok(!!due, '到期补发一条 keepBytes:0 的旧快照', due ? 'keepBytes=' + due.keepBytes : '没等到');
+    const rr = call({ target: 'offscreen', type: 'resume', taskId: 'p10' });
+    ok(rr && rr.ok === false, '会话随到期释放，点继续会被拒', JSON.stringify(rr));
+  } finally {
+    globalThis.setTimeout = realST;
+    fault = null;
+  }
+}
+
 /* ---------- 收尾 ---------- */
 for (const f of tmp) {
   try {

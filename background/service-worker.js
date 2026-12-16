@@ -14,6 +14,7 @@ const mediaLoading = new Map(); // tabId -> 正在进行的加载，供并发上
 /** @type {Map<string, any>} */
 const tasks = new Map();
 let tasksLoaded = null;
+let saveChain = Promise.resolve(); // 任务表写入串行队列（见 saveTasks）
 
 /* ------------------------------------------------------------------ */
 /* 工具                                                                */
@@ -61,6 +62,34 @@ function resourceKeyOf(url) {
   }
 }
 
+/**
+ * 同一个资源路径在页面上重新签发过的新地址（查询串里的签名换了）。
+ * 列表里的条目只保留每个路径最新的一条，所以按资源身份找即可。
+ */
+async function findFreshUrl(tabId, oldUrl) {
+  if (tabId == null || !oldUrl) return '';
+  const want = resourceKeyOf(oldUrl);
+  if (!want) return '';
+  let m;
+  try {
+    m = await getTabMap(tabId);
+  } catch {
+    return '';
+  }
+  let best = '';
+  let ts = -1;
+  for (const it of m.values()) {
+    if (!it || it.stale || !it.url || it.url === oldUrl) continue;
+    if (resourceKeyOf(it.url) !== want) continue;
+    const t = it.ts || 0;
+    if (t > ts) {
+      ts = t;
+      best = it.url;
+    }
+  }
+  return best;
+}
+
 function safeHost(url) {
   try {
     return new URL(url).hostname.replace(/^www\./, '');
@@ -104,19 +133,33 @@ async function loadTasks() {
   return tasksLoaded;
 }
 
-async function saveTasks() {
-  try {
-    const arr = [...tasks.values()].slice(-40).map((t) => ({
-      id: t.id, kind: t.kind, title: t.title, status: t.status,
-      progress: t.progress, speed: t.speed, received: t.received, total: t.total,
-      error: t.error, filename: t.filename, createdAt: t.createdAt, pageUrl: t.pageUrl,
-      savedTo: t.savedTo, dirName: t.dirName, saveWarn: t.saveWarn,
-      // 重试要用到这些：地址、档位、来源帧。少了就只能让用户回源列表重选
-      url: t.url, mime: t.mime, tabId: t.tabId, frameId: t.frameId,
-      recId: t.recId, variant: t.variant, variantUri: t.variantUri, live: !!t.live
-    }));
-    await chrome.storage.session.set({ 'vf:tasks': arr });
-  } catch {}
+/**
+ * 把当前任务表写进 session 存储。
+ *
+ * 每次进度上报都会调一次，调用很密。写入必须排队，而且快照在真正轮到写入的
+ * 时刻才取：否则并发保存各有各的旧快照，先排队的旧快照可能晚一步落地，把
+ * 刚删除的条目（比如「清空」删掉的终态任务）又写回存储，后台一重启它们就复活。
+ * 串行化 + 取快照延后到执行时，最后一次写入必然对应当前 Map。
+ */
+function saveTasks() {
+  saveChain = saveChain
+    .then(async () => {
+      try {
+        const arr = [...tasks.values()].slice(-40).map((t) => ({
+          id: t.id, kind: t.kind, title: t.title, status: t.status,
+          progress: t.progress, speed: t.speed, received: t.received, total: t.total,
+          error: t.error, filename: t.filename, createdAt: t.createdAt, pageUrl: t.pageUrl,
+          savedTo: t.savedTo, dirName: t.dirName, saveWarn: t.saveWarn,
+          // 重试要用到这些：地址、档位、来源帧。少了就只能让用户回源列表重选
+          url: t.url, mime: t.mime, tabId: t.tabId, frameId: t.frameId,
+          recId: t.recId, variant: t.variant, variantUri: t.variantUri, live: !!t.live,
+          audioUrl: t.audioUrl || ''
+        }));
+        await chrome.storage.session.set({ 'vf:tasks': arr });
+      } catch {}
+    })
+    .catch(() => {});
+  return saveChain;
 }
 
 /* ------------------------------------------------------------------ */
@@ -923,17 +966,57 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  /* ---- 引擎遇到 404/410：向页面侧要同一资源最新签发的地址 ---- */
+  if (msg.target === 'sw' && msg.type === 'refresh-url') {
+    (async () => {
+      try {
+        await loadTasks();
+        const fresh = await findFreshUrl(msg.tabId, msg.url);
+        if (!fresh) {
+          sendResponse({ ok: false, error: '页面没有更新的地址' });
+          return;
+        }
+        const t = tasks.get(msg.taskId);
+        if (t) {
+          if (t.url === msg.url) t.url = fresh;
+          if (t.audioUrl === msg.url) t.audioUrl = fresh;
+          // 新地址可能是另一个 CDN 主机，先把 Referer 规则补上再放行
+          if (t.referer) {
+            try {
+              await armHostReferer(t.id, fresh, t.referer);
+            } catch {}
+          }
+          saveTasks();
+        }
+        sendResponse({ ok: true, url: fresh });
+      } catch (e) {
+        sendResponse({ ok: false, error: String((e && e.message) || e) });
+      }
+    })();
+    return true;
+  }
+
   /* ---- 来自 offscreen 的进度 ---- */
   if (msg.target === 'sw' && msg.type === 'task-update') {
-    const t = tasks.get(msg.task.id);
-    if (t) Object.assign(t, msg.task);
-    else tasks.set(msg.task.id, msg.task);
-    saveTasks();
-    chrome.runtime.sendMessage({ target: 'popup', type: 'task-update', task: msg.task }).catch(() => {});
-    if (msg.task.status === 'done' || msg.task.status === 'error' || msg.task.status === 'canceled') {
-      releaseReferer(msg.task.id);
-    }
-    sendResponse({ ok: true });
+    // 先确保存储里的任务已恢复（SW 重启后 tasks 还是空的），再决定这条通知收不收。
+    // 列表里已经没有的任务 —— 用户点过「清空」，或者失败任务断点保留期满后引擎
+    // 补发的那条「断点已清」旧快照 —— 不能再无条件 set 回来，否则弹窗里会诈尸。
+    loadTasks()
+      .then(() => {
+        const t = tasks.get(msg.task.id);
+        if (!t) {
+          sendResponse({ ok: true, ignored: true });
+          return;
+        }
+        Object.assign(t, msg.task);
+        saveTasks();
+        chrome.runtime.sendMessage({ target: 'popup', type: 'task-update', task: msg.task }).catch(() => {});
+        if (msg.task.status === 'done' || msg.task.status === 'error' || msg.task.status === 'canceled') {
+          releaseReferer(msg.task.id);
+        }
+        sendResponse({ ok: true });
+      })
+      .catch(() => sendResponse({ ok: false }));
     return true;
   }
 
@@ -1232,6 +1315,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             break;
           }
           case 'clear-tasks': {
+            // 先把存储里的任务加载进来：否则刚重启就点清空会删了个空表，
+            // 随后 loadTasks 又把旧任务刷回来
+            await loadTasks();
             for (const [k, t] of tasks) {
               if (['done', 'error', 'canceled', 'interrupted'].includes(t.status)) tasks.delete(k);
             }

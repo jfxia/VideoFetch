@@ -110,7 +110,43 @@ function isAbort(e) {
   return !!e && (e.name === 'AbortError' || /abort/i.test(String(e.message || '')));
 }
 
+function httpError(status, message) {
+  const e = new Error(message || `HTTP ${status}`);
+  e.status = status;
+  return e;
+}
+
+/** 从错误里取 HTTP 状态码（兼容 fetchKey 等只写了文字的旧错误） */
+function statusOf(e) {
+  if (e && typeof e.status === 'number') return e.status;
+  const m = /\bHTTP\s+(\d{3})\b/.exec(String((e && e.message) || ''));
+  return m ? +m[1] : 0;
+}
+
+/**
+ * 地址失效类错误：分片/直链的时效签名过期、防盗链、资源被撤下。
+ * 这些不是网络抖动，值得刷新一次播放列表或页面签发的新地址再试；
+ * 刷新也救不回来时才让任务失败。
+ */
+function isDeadLink(e) {
+  const s = statusOf(e);
+  return s === 401 || s === 403 || s === 404 || s === 410;
+}
+
 const sig = (ctl) => (ctl && ctl.ab ? ctl.ab.signal : undefined);
+
+/** 向后台要同一资源在页面上更新的签名地址（页面播放器重新签发过才有） */
+async function requestFreshUrl(ctl, oldUrl) {
+  try {
+    const t = ctl && ctl.task;
+    const r = await sendMsg({
+      target: 'sw', type: 'refresh-url',
+      taskId: t ? t.id : '', tabId: t ? t.tabId : null, url: oldUrl
+    });
+    if (r && r.ok && r.url && r.url !== oldUrl) return r.url;
+  } catch {}
+  return '';
+}
 
 /**
  * 暂停/保存时给在途请求留一点收尾时间，超时就掐断。
@@ -164,9 +200,14 @@ async function httpGet(url, opts = {}) {
     }
   }
   if (res.status === 403 || res.status === 401) {
-    throw new Error(`HTTP ${res.status}（站点启用了防盗链，扩展没能提供正确的来源）`);
+    throw httpError(res.status, `HTTP ${res.status}（站点启用了防盗链，扩展没能提供正确的来源）`);
   }
-  throw new Error(`HTTP ${res.status}`);
+  if (res.status === 404 || res.status === 410) {
+    // 404 最常见的成因不是资源没了，而是地址里带的时效签名过期了：
+    // 长视频下到一半 / 暂停一会儿 / 失败后重试，旧地址都会突然开始 404。
+    throw httpError(res.status, `HTTP ${res.status}（下载地址已失效：带时效签名的链接可能已过期，刷新页面后重试）`);
+  }
+  throw httpError(res.status, `HTTP ${res.status}`);
 }
 
 async function loadPlaylist(url, referer, signal) {
@@ -256,7 +297,7 @@ async function runOrdered(items, worker, concurrency, onItem, shouldStop, opts) 
               return;
             }
             results.set(idx, { e });
-            if (/401|403|404/.test(String(e && e.message))) fatal = e;
+            if (isDeadLink(e)) fatal = e;
           }
         )
         .finally(() => {
@@ -374,15 +415,34 @@ async function fetchMapInit(ctl, pl) {
 }
 
 async function pushMapSegment(ctl, pl) {
-  if (!pl.segments.find((s) => s.map)) return;
-  try {
-    const buf = await fetchMapInit(ctl, pl);
+  const findHost = () => {
+    const cur = ctl.hlsPl || pl;
+    return cur && cur.segments ? cur.segments.find((s) => s.map) : null;
+  };
+  const first = findHost();
+  if (!first) return;
+  const pushOnce = async () => {
+    const cur = findHost() || first;
+    const m = cur.map;
+    const buf = await fetchSegment({ url: m.url, byterange: m.byterange, key: null, seq: 0 }, ctl);
     if (!buf) return;
     await ctl.asm.push(buf, { isInit: true });
     await flushAsm(ctl);
     ctl.mapDone = true;
+  };
+  try {
+    await pushOnce();
   } catch (e) {
-    ctl.log('init 段下载失败：' + e.message, 'warn');
+    if (!isAbort(e) && isDeadLink(e)) {
+      try {
+        await refreshHlsPlaylist(ctl);
+        await pushOnce();
+        return;
+      } catch (e2) {
+        e = e2;
+      }
+    }
+    ctl.log('init 段下载失败：' + (e && e.message ? e.message : e), 'warn');
   }
 }
 
@@ -586,13 +646,13 @@ async function runVod(ctl, pl, from) {
 
   await runOrdered(
     segs.slice(first),
-    (seg) => fetchSegment(seg, ctl),
+    (seg, i) => fetchVodSegment(ctl, first + i),
     concurrency,
     async (buf, i) => {
       const idx = first + i;
-      const seg = segs[idx];
+      const cur = (ctl.hlsPl && ctl.hlsPl.segments && ctl.hlsPl.segments[idx]) || segs[idx];
       await ctl.asm.push(buf, { startTime });
-      startTime += seg.duration || 0;
+      startTime += cur.duration || 0;
       await flushAsm(ctl);
       received += buf.byteLength;
       // 断点位点：继续时从下一段接着下，不重复拉已经落盘的分片
@@ -628,6 +688,16 @@ async function sleepUnless(ms, fn) {
   }
 }
 
+/** 直播段的身份：序号 + 路径（签名查询串每次刷新都会变，不能算作新段） */
+function liveSegKey(s) {
+  try {
+    const u = new URL(s.url);
+    return s.seq + '|' + u.pathname + (s.discontinuity ? '|d' : '');
+  } catch {
+    return s.seq + '|' + s.url;
+  }
+}
+
 async function runLive(ctl, playlistUrl, firstPl) {
   const seen = ctl.liveSeen || (ctl.liveSeen = new Set());
   const concurrency = Math.min(4, ctl.concurrency);
@@ -635,6 +705,52 @@ async function runLive(ctl, playlistUrl, firstPl) {
   let received = ctl.liveBytes || 0;
   let pl = firstPl || ctl.hlsPl || null;
   let rounds = 0;
+  let liveRefreshP = null;
+  let liveRefreshedAt = 0;
+
+  // 直播播放列表重新取一份：分片被重新签名后可换新地址
+  const reloadLive = async () => {
+    if (liveRefreshP) return liveRefreshP;
+    if (liveRefreshedAt && Date.now() - liveRefreshedAt < 800 && ctl.hlsPl) return ctl.hlsPl;
+    liveRefreshP = (async () => {
+      try {
+        const fresh = await reloadHlsMedia(ctl);
+        if (!fresh.segments || !fresh.segments.length) throw new Error('播放列表中没有媒体分片');
+        ctl.hlsPl = fresh;
+        liveRefreshedAt = Date.now();
+        ctl.log('直播播放列表已重新获取，后续分片改用新签发的地址');
+        return fresh;
+      } finally {
+        liveRefreshP = null;
+      }
+    })();
+    return liveRefreshP;
+  };
+
+  const fetchLiveSeg = async (seg) => {
+    try {
+      return await fetchSegment(seg, ctl);
+    } catch (e) {
+      if (isAbort(e) || !isDeadLink(e)) throw e;
+      let fresh = null;
+      try {
+        fresh = await reloadLive();
+      } catch (e2) {
+        if (isAbort(e2)) throw e2;
+      }
+      const hit = fresh && fresh.segments.find((s) => s.seq === seg.seq && s.url);
+      if (hit) {
+        try {
+          return await fetchSegment(hit, ctl);
+        } catch (e2) {
+          if (isAbort(e2) || !isDeadLink(e2)) throw e2;
+        }
+      }
+      // 直播窗口已经滚过去了：这一段撤不回，跳过它，不要把整条录制打断
+      ctl.log('直播分片 #' + seg.seq + ' 已不可取，跳过（' + (e.message || e) + '）', 'warn');
+      return null;
+    }
+  };
 
   ctl.phase = 'hls-live';
   ctl.partialOk = true;
@@ -643,7 +759,11 @@ async function runLive(ctl, playlistUrl, firstPl) {
   while (!stopNow(ctl)) {
     if (rounds > 0 || !pl) {
       try {
-        pl = await loadPlaylist(playlistUrl, ctl.task.pageUrl, sig(ctl));
+        const freshPl = await reloadHlsMedia(ctl);
+        if (freshPl && freshPl.segments && freshPl.segments.length) {
+          pl = freshPl;
+          ctl.hlsPl = pl;
+        }
       } catch (e) {
         ctl.log('直播列表刷新失败，重试：' + e.message, 'warn');
         await sleepUnless(1500, () => stopNow(ctl));
@@ -655,19 +775,21 @@ async function runLive(ctl, playlistUrl, firstPl) {
 
     if (pl.hasMap && !ctl.mapDone) await pushMapSegment(ctl, pl);
 
-    const fresh = pl.segments.filter((s) => !seen.has(s.seq + '|' + s.url));
-    for (const s of fresh) seen.add(s.seq + '|' + s.url);
+    const fresh = pl.segments.filter((s) => !seen.has(liveSegKey(s)));
+    for (const s of fresh) seen.add(liveSegKey(s));
 
     if (fresh.length) {
       await runOrdered(
         fresh,
-        (seg) => fetchSegment(seg, ctl),
+        (seg) => fetchLiveSeg(seg),
         concurrency,
         async (buf, idx) => {
-          await ctl.asm.push(buf, { startTime });
+          if (buf) {
+            await ctl.asm.push(buf, { startTime });
+            await flushAsm(ctl);
+            received += buf.byteLength;
+          }
           startTime += fresh[idx].duration || 0;
-          await flushAsm(ctl);
-          received += buf.byteLength;
           ctl.liveTime = startTime;
           ctl.liveBytes = received;
           reportProgress(
@@ -697,8 +819,46 @@ const SEG_SIZE = 4 * 1024 * 1024;
 
 async function runFile(ctl) {
   const task = ctl.task;
-  const url = task.url;
+  const link = { url: task.url };
   const concurrency = ctl.concurrency;
+
+  /** 地址失效（多为签名过期）时，向页面侧要同资源的新地址；拿到就换 */
+  const swapFresh = async (old) => {
+    const fresh = await requestFreshUrl(ctl, old);
+    if (!fresh) return '';
+    if (old === link.url) {
+      link.url = fresh;
+      task.url = fresh;
+    }
+    ctl.log('下载地址已失效，改用页面最新签发的地址继续', 'warn');
+    return fresh;
+  };
+  // 探测/首请求用：404/410 时换新地址再试一次（探测不是 Range 成功就重来）
+  const fetchAuto = async (init) => {
+    let res = await fetch(link.url, init);
+    if (res.status === 404 || res.status === 410) {
+      const fresh = await swapFresh(link.url);
+      if (fresh) {
+        try {
+          if (res.body) await res.body.cancel();
+        } catch {}
+        res = await fetch(fresh, init);
+      }
+    }
+    return res;
+  };
+  // 分片/流式请求用：httpGet 抛失效错误时换新地址重试同一段 Range
+  const httpAuto = async (init) => {
+    const old = link.url;
+    try {
+      return await httpGet(old, init);
+    } catch (e) {
+      if (isAbort(e) || !isDeadLink(e)) throw e;
+      const fresh = await swapFresh(old);
+      if (!fresh) throw e;
+      return httpGet(fresh, init);
+    }
+  };
 
   ctl.phase = 'file';
 
@@ -714,7 +874,7 @@ async function runFile(ctl) {
     if ((ctl.fileBytes || 0) > 0) {
       let total = -1;
       try {
-        const r = await fetch(url, {
+        const r = await fetchAuto({
           headers: { Range: 'bytes=0-1' },
           credentials: 'include',
           cache: 'no-store',
@@ -743,7 +903,7 @@ async function runFile(ctl) {
     let size = 0;
     let ranges = false;
     try {
-      const probe = await fetch(url, {
+      const probe = await fetchAuto({
         headers: { Range: 'bytes=0-1' },
         credentials: 'include',
         cache: 'no-store',
@@ -793,7 +953,7 @@ async function runFile(ctl) {
       async (i) => {
         const start = i * SEG_SIZE;
         const end = Math.min(size - 1, start + SEG_SIZE - 1);
-        const res = await httpGet(url, { headers: { Range: `bytes=${start}-${end}` }, signal: sig(ctl) });
+        const res = await httpAuto({ headers: { Range: `bytes=${start}-${end}` }, signal: sig(ctl) });
         return new Uint8Array(await res.arrayBuffer());
       },
       concurrency,
@@ -818,7 +978,7 @@ async function runFile(ctl) {
     const headers = received > 0 ? { Range: `bytes=${received}-` } : {};
     let res;
     try {
-      res = await httpGet(url, { headers, signal: sig(ctl) });
+      res = await httpAuto({ headers, signal: sig(ctl) });
     } catch (e) {
       if (isAbort(e)) throw new PauseSignal();
       throw e;
@@ -867,7 +1027,7 @@ async function runFile(ctl) {
     if (ctl.pauseReq && !ctl.stop) throw new PauseSignal();
   }
 
-  ctl.task.fileExt = guessExt(url, ctl.task.mime);
+  ctl.task.fileExt = guessExt(link.url, ctl.task.mime);
 
   // 分轨站点：视频轨与音轨是两条独立的流，只下视频那条成片必然没有声音。
   // 选档时把配对音轨一并带过来（task.audioUrl），下完直接合成一个文件。
@@ -911,7 +1071,17 @@ async function mergePairedAudio(ctl) {
       if (listTracks(v.init).some((t) => t.handler === 'soun')) return;
     } catch {}
 
-    const res = await httpGet(task.audioUrl, { signal: sig(ctl) });
+    let res;
+    try {
+      res = await httpGet(task.audioUrl, { signal: sig(ctl) });
+    } catch (e) {
+      if (isAbort(e) || !isDeadLink(e)) throw e;
+      const fresh = await requestFreshUrl(ctl, task.audioUrl);
+      if (!fresh) throw e;
+      task.audioUrl = fresh;
+      ctl.log('音轨地址已失效，改用页面最新签发的地址继续', 'warn');
+      res = await httpGet(fresh, { signal: sig(ctl) });
+    }
     // 音轨自带体积时再核一次：视频 + 音轨才是真正的内存占用
     const aLen = parseInt((res.headers && res.headers.get('content-length')) || '0', 10) || 0;
     if (muxTooBig(ctl.store && ctl.store.size, aLen)) {
@@ -1659,7 +1829,7 @@ function saveTask(taskId) {
 async function armSegmentHosts(ctl, urls) {
   const ref = ctl.task.referer;
   if (!ref) return;
-  const seen = new Set();
+  const seen = ctl.armedHosts || (ctl.armedHosts = new Set());
   try {
     seen.add(new URL(ctl.task.url).host);
   } catch {}
@@ -1673,6 +1843,123 @@ async function armSegmentHosts(ctl, urls) {
     if (!host || seen.has(host)) continue;
     seen.add(host);
     await sendMsg({ target: 'sw', type: 'arm-referer', taskId: ctl.task.id, url: u, referer: ref });
+  }
+}
+
+/**
+ * 重新取一遍媒体播放列表；有 master 时先刷 master 再按原档位重取变体，
+ * 这样带时效签名的 master / 变体 / 分片地址都能一起换成新签发的。
+ */
+async function reloadHlsMedia(ctl) {
+  const task = ctl.task;
+  const loadSmart = async (url, kind) => {
+    try {
+      return { url, pl: await loadPlaylist(url, task.pageUrl, sig(ctl)) };
+    } catch (e) {
+      if (isAbort(e) || !isDeadLink(e)) throw e;
+      const fresh = await requestFreshUrl(ctl, url);
+      if (!fresh) throw e;
+      if (kind === 'master') ctl.masterUrl = fresh;
+      else if (kind === 'media') ctl.playlistUrl = fresh;
+      if (task.url === url) task.url = fresh;
+      if (task.variantUri === url) task.variantUri = fresh;
+      ctl.log('播放列表地址已失效，改用页面最新签发的地址', 'warn');
+      return { url: fresh, pl: await loadPlaylist(fresh, task.pageUrl, sig(ctl)) };
+    }
+  };
+  let mediaUrl = ctl.playlistUrl || task.url;
+  let audioUrl = ctl.audioUrl || '';
+  if (ctl.masterUrl) {
+    const m = await loadSmart(ctl.masterUrl, 'master');
+    if (m.pl.type !== 'master') throw new Error('主播放列表已不是 master');
+    const v = pickVariant(m.pl, task.variant, task.variantUri, task.wantHeight);
+    if (!v) throw new Error('该 m3u8 没有可用清晰度');
+    task.variantLabel = shortLabel(v);
+    audioUrl = audioUriFor(m.pl, v) || audioUrl;
+    mediaUrl = v.uri;
+  }
+  const r = await loadSmart(mediaUrl, 'media');
+  const pl = r.pl;
+  if (pl.type !== 'media' || !pl.segments.length) throw new Error('播放列表中没有媒体分片');
+  if (pl.encrypted === 'SAMPLE-AES') throw new Error('该流使用 SAMPLE-AES 加密，暂不支持');
+  ctl.playlistUrl = r.url;
+  ctl.audioUrl = audioUrl;
+  return pl;
+}
+
+function playlistTotal(pl) {
+  return (pl.segments || []).reduce((a, s) => a + (s.duration || 0), 0);
+}
+
+/**
+ * 点播 HLS 的地址刷新：404/403 多由分片签名过期引起，重取一次播放列表就能拿到新签名。
+ * 并发多个分片同时 404 时共用一次刷新；短时间内的重复失效直接用刚刷到的新列表。
+ * 点播要求段数与总时长不变才敢按原索引续下，否则说明列表已重排，宁可报错也不拼错片。
+ */
+async function refreshHlsPlaylist(ctl) {
+  if (ctl.hlsRefreshErr && Date.now() - (ctl.hlsRefreshErrAt || 0) < 1500) throw ctl.hlsRefreshErr;
+  if (ctl.hlsRefreshP) return ctl.hlsRefreshP;
+  if (ctl.hlsRefreshedAt && Date.now() - ctl.hlsRefreshedAt < 1200 && ctl.hlsPl) return ctl.hlsPl;
+  ctl.hlsRefreshP = (async () => {
+    const old = ctl.hlsPl;
+    try {
+      const fresh = await reloadHlsMedia(ctl);
+      if (old && old.endList) {
+        if (old.segments.length !== fresh.segments.length) {
+          throw new Error('播放列表已变化（分片数不同），无法按断点续下');
+        }
+        const a = playlistTotal(old);
+        const b = playlistTotal(fresh);
+        if (a > 0 && Math.abs(b - a) / a > 0.01) {
+          throw new Error('播放列表已变化（总时长不同），无法按断点续下');
+        }
+      }
+      ctl.hlsPl = fresh;
+      ctl.hlsRefreshedAt = Date.now();
+      ctl.hlsRefreshErr = null;
+      ctl.log('播放列表已重新获取，后续分片改用新签发的地址');
+      armSegmentHosts(
+        ctl,
+        fresh.segments.slice(0, 24).map((s) => s.url).concat(ctl.audioUrl ? [ctl.audioUrl] : [])
+      ).catch(() => {});
+      return fresh;
+    } catch (e) {
+      ctl.hlsRefreshErr = e;
+      ctl.hlsRefreshErrAt = Date.now();
+      throw e;
+    } finally {
+      ctl.hlsRefreshP = null;
+    }
+  })();
+  return ctl.hlsRefreshP;
+}
+
+/** 点播分片：失效时刷新播放列表，按同一索引换成新地址再试一次 */
+async function fetchVodSegment(ctl, idx) {
+  const pick = () => {
+    const pl = ctl.hlsPl;
+    return pl && pl.segments ? pl.segments[idx] || null : null;
+  };
+  const seg = pick();
+  if (!seg) throw new Error('分片不存在');
+  try {
+    return await fetchSegment(seg, ctl);
+  } catch (e) {
+    if (isAbort(e) || !isDeadLink(e)) throw e;
+    const st = statusOf(e);
+    let fresh = null;
+    try {
+      fresh = await refreshHlsPlaylist(ctl);
+    } catch (e2) {
+      if (isAbort(e2)) throw e2;
+      const why = (e2 && e2.message) || String(e2);
+      throw httpError(st || 404, `${e.message}；播放列表刷新失败：${why}`);
+    }
+    if (!fresh) throw e;
+    const next = pick();
+    if (!next) throw e;
+    ctl.log(`分片 #${idx} 地址失效（HTTP ${st}），已换新地址重试`, 'warn');
+    return fetchSegment(next, ctl);
   }
 }
 
@@ -1706,9 +1993,10 @@ async function startHls(ctl, resume) {
   let pl = null;
 
   if (resume && ctl.hlsPl) {
-    // 续传：子列表可能带时效签名，重新取一次；段序不会变，断点索引照旧
+    // 续传：子列表/分片可能带时效签名，整条链重新取一遍（master → 变体 → 媒体列表）；
+    // 段序不变，断点索引照旧
     try {
-      const fresh = await loadPlaylist(playlistUrl, task.pageUrl, sig(ctl));
+      const fresh = await reloadHlsMedia(ctl);
       if (fresh.type === 'media' && fresh.segments.length) pl = fresh;
     } catch (e) {
       ctl.log('播放列表刷新失败，沿用上次解析结果：' + e.message, 'warn');
@@ -1736,6 +2024,7 @@ async function startHls(ctl, resume) {
 
     if (pl.type === 'master') {
       const master = pl;
+      ctl.masterUrl = playlistUrl;
       const v = pickVariant(pl, task.variant, task.variantUri, task.wantHeight);
       if (!v) throw new Error('该 m3u8 没有可用清晰度');
       task.variantLabel = shortLabel(v);
@@ -1768,6 +2057,9 @@ async function startHls(ctl, resume) {
       ctl.asm.rawStore = ctl.rawStore;
     }
   }
+
+  playlistUrl = ctl.playlistUrl || playlistUrl;
+  audioUrl = ctl.audioUrl || audioUrl;
 
   if (task.live) {
     await runLive(ctl, playlistUrl, pl);
